@@ -1,0 +1,11 @@
+{
+  "name": "nightshift",
+  "owner": { "name": "nightshift contributors" },
+  "plugins": [
+    {
+      "name": "nightshift",
+      "source": "./",
+      "description": "Run Claude Code tasks on a machine that stays on: start them now or on a schedule, move the session you are in, and see what needs you above the prompt."
+    }
+  ]
+}

@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""nightshift: run Claude Code tasks on a machine that stays on.
+
+  nightshift setup HOST              install or update the service on HOST (anything ssh accepts)
+  nightshift                         what is running, scheduled and finished
+  nightshift run "do this"           start a task there now
+  nightshift run "do this" --when "sundays 11:17"
+                                     or later, or again and again
+  nightshift run "do this" --here    in the project you are in, copied over with its uncommitted changes
+
+  nightshift move [SESSION] [-m "what to do next"]
+                                     move a session from this computer to the host, with its project
+  nightshift back NAME               bring a session and its work back
+
+  nightshift log NAME [-f]           what a session is doing or has reported
+  nightshift reply NAME "text"       answer it, or continue a finished one
+  nightshift open NAME               open the live session in this terminal
+  nightshift stop|remove NAME
+  nightshift now|pause|resume|delete TASK
+
+  nightshift trust NAME|DIR          let Claude work in a folder there (asked once per project)
+  nightshift login                   sign Claude in there
+  nightshift notify ntfy URL | telegram CHAT | command CMD ARG... | test | off
+  nightshift notes                   edit what every session should know about that machine
+  nightshift uninstall
+
+--when takes: in 2 hours, tomorrow 9:00, every day at 9:00, sundays 11:17, weekdays 18:00, every 6 hours,
+monthly, 2027-01-15 09:00, and systemd calendar expressions. Times are in this computer's time zone.
+"""
+import argparse, getpass, glob, json, os, re, shlex, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config", "nightshift/config.json")
+PROJECTS = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or HOME + "/.claude", "projects")
+MUX = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/nightshift-%C", "-o", "ControlPersist=10m",
+       "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
+MAX_MB = 300        # a folder that is not a git repository is only copied up to this size
+MARK = {"working": "✽", "blocked": "✻", "untrusted": "✻", "done": "✔", "failed": "✘", "stopped": "■"}
+as_json = False     # --json: one JSON object per line, for the plugin
+
+
+# ---------- output
+
+def say(text):
+    print(json.dumps({"say": text}) if as_json else text, flush=True)
+
+
+def finish(text, **data):
+    print(json.dumps({"done": {"text": text, **data}}) if as_json else text, flush=True)
+
+
+def die(text, kind="problem"):
+    if as_json:
+        print(json.dumps({"error": text, "kind": kind}), flush=True)
+        sys.exit(1)
+    sys.exit("nightshift: " + text)
+
+
+# ---------- talking to the host
+
+def host():
+    try:
+        with open(CONFIG) as fh:
+            saved = json.load(fh).get("host")
+    except (OSError, ValueError):
+        saved = None
+    return os.environ.get("NIGHTSHIFT_HOST") or saved or die("choose a machine first: nightshift setup HOST", "setup")
+
+
+def ssh_command(name=None):
+    # Without a terminal, ssh must fail instead of asking for a password or a host key.
+    return [os.environ.get("NIGHTSHIFT_SSH", "ssh"), *MUX, *(["-o", "BatchMode=yes"] if as_json or not sys.stdin.isatty() else []), name or host()]
+
+
+def remote(script, *args):
+    return "bash -c %s _ %s" % (shlex.quote(script), " ".join(map(shlex.quote, args)))
+
+
+def ssh(script, *args, stdin=None, check=True, name=None):
+    """Run a bash script on the host with positional arguments. Returns its output."""
+    p = subprocess.run([*ssh_command(name), remote(script, *args)], input=stdin or b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = p.stdout.decode(errors="replace").strip(), p.stderr.decode(errors="replace").strip()
+    if p.returncode == 255:
+        die("could not reach %s: %s" % (name or host(), (err.splitlines() or ["no answer"])[-1]), "offline")
+    if check and p.returncode:
+        die(err or out or "%s answered with exit code %d" % (name or host(), p.returncode))
+    return out if check else (p.returncode, out, err)
+
+
+def in_terminal(command):
+    return subprocess.call([os.environ.get("NIGHTSHIFT_SSH", "ssh"), "-t", *MUX, host(), "bash -lc " + shlex.quote('PATH="$PATH:$HOME/.local/bin"; ' + command)])
+
+
+def request(body):
+    code, out, err = ssh("exec python3 ~/.nightshift/nightshift.py call", stdin=json.dumps(body).encode(), check=False)
+    if code:
+        die("nightshift is not installed on %s. Run: nightshift setup %s" % (host(), host()) if "No such file" in err else err or out, "setup")
+    return json.loads(out)
+
+
+def api(op, **fields):
+    r = request({"op": op, "client_home": HOME, **fields})
+    return r["ok"] if "ok" in r else die(r["error"], r.get("kind", "problem"))
+
+
+# ---------- showing things
+
+def when(t):
+    if not t:
+        return "-"
+    d = t - time.time()
+    a = abs(d)
+    n = "%dm" % (a // 60) if a < 3600 else "%dh" % (a // 3600) if a < 86400 else "%dd" % (a // 86400)
+    return ("in " + n if d > 0 else n + " ago") + time.strftime("  (%a %d %b %H:%M)", time.localtime(t))
+
+
+def cmd_ls(a):
+    s = api("state")
+    say("Scheduled on %s" % s["host"])
+    for t in s["tasks"]:
+        say("  %-28s %-22s %s" % (t["name"], t["when"], "paused" if not t["enabled"] else when(t["next"])))
+        if t.get("error"):
+            say("    the last start failed: " + t["error"].splitlines()[0])
+    if not s["tasks"]:
+        say("  nothing yet")
+    say("\nSessions")
+    for r in s["runs"][:15]:
+        note = {"blocked": "needs you: %s" % (r.get("waiting") or "a question"), "untrusted": "trust its folder: nightshift trust " + r["name"],
+                "working": r.get("activity") or "working"}.get(r["state"], r.get("summary") or r["state"])
+        say("  %s %-28s %-28s %s" % (MARK.get(r["state"], "?"), r["name"], when(r["ended"] or r["started"]), note[:90]))
+    if not s["runs"]:
+        say("  nothing yet")
+    if s["login"].get("ok") is False:
+        say("\nClaude is signed out there. Run: nightshift login")
+
+
+def cmd_log(a):
+    shown = []
+    while True:
+        r = api("log", id=a.name)
+        evs = r["events"]
+        fresh = evs[max((i for i, e in enumerate(evs) if e == shown[-1]), default=-1) + 1:] if shown else evs
+        for e in fresh:
+            say({"you": "\n> ", "claude": "\n", "tool": "  ⎿ "}[e["who"]] + (e["text"] if e["who"] != "tool" else e["text"][:160]))
+        shown = evs or shown
+        if not a.follow or r["run"]["state"] not in ("working", "blocked", "untrusted"):
+            return finish("\n[%s]" % r["run"]["state"])
+        time.sleep(3)
+
+
+# ---------- tasks
+
+def timezone():
+    m = re.search(r"zoneinfo/(.+)$", os.path.realpath("/etc/localtime"))
+    if m:
+        return m[1]
+    try:
+        with open("/etc/timezone") as fh:
+            return fh.read().strip() or "UTC"
+    except OSError:
+        return "UTC"
+
+
+def started(r):
+    if r["state"] == "untrusted":
+        text = "%s is ready, but Claude has never worked in %s there. Trust that folder once and it starts by itself." % (r["name"], r["dir"])
+        if as_json or not sys.stdin.isatty():
+            return finish(text + "\n  nightshift trust " + r["name"], run=r)
+        say(text)
+        return trust(r["dir"], r["id"])
+    finish("Started %s on %s.\n  nightshift log -f %s" % (r["name"], host(), r["name"]), run=r)
+
+
+def cmd_run(a):
+    prompt = sys.stdin.read() if a.prompt == "-" else a.prompt
+    where = a.dir
+    if a.here:
+        where = project(os.getcwd())
+        push_files(where, a.replace)
+    r = api("run", prompt=prompt, name=a.name, dir=where, model=a.model, mode=a.mode, limit=a.limit, quiet=a.quiet, send_report=a.send_report,
+            when=a.when, tz=a.tz or timezone(), replace=a.replace)
+    if "run" in r:
+        return started(r["run"])
+    t = r["task"]
+    finish("%s will run %s. Next: %s" % (t["name"], t["when"], when(t["next"])), task=t)
+
+
+def cmd_task(a):
+    r = api("task", name=a.name, action={"now": "run"}.get(a.cmd, a.cmd))
+    if "run" in r:
+        return started(r["run"])
+    finish({"pause": "Paused %s.", "resume": "Resumed %s.", "delete": "Deleted the schedule of %s."}[a.cmd] % a.name)
+
+
+def cmd_session(a):
+    r = api("session", id=a.name, action=a.cmd, text=getattr(a, "text", None))["run"]
+    finish({"stop": "Stopped %s.", "remove": "Removed %s.", "reply": "Sent to %s."}[a.cmd] % r["name"], run=r)
+
+
+def cmd_open(a):
+    r = api("log", id=a.name, limit=1)["run"]
+    if r["state"] == "untrusted":
+        return trust(r["dir"], r["id"])
+    say("Opening %s. Ctrl+Z comes back here, and the session goes on." % r["name"])
+    in_terminal("cd %s && exec claude attach %s" % (shlex.quote(r["dir"]), shlex.quote(r["id"])))
+
+
+def trust(path, run=None):
+    say("Opening Claude on %s in %s\nChoose \"Yes, I trust this folder\", then type /exit.\n" % (host(), path))
+    in_terminal("cd %s && claude" % shlex.quote(path))
+    if run:
+        api("session", id=run, action="retry")
+        finish("If you trusted it, the session starts within seconds.")
+
+
+def cmd_trust(a):
+    if a.name.startswith(("/", "~", ".")):
+        return trust(a.name if a.name.startswith("/") else os.path.abspath(a.name))
+    r = api("log", id=a.name, limit=1)["run"]
+    trust(r["dir"], r["id"])
+
+
+def cmd_login(a):
+    sys.exit(in_terminal("claude auth login"))
+
+
+def cmd_notes(a):
+    sys.exit(in_terminal('touch ~/.nightshift/machine.md && "${EDITOR:-nano}" ~/.nightshift/machine.md'))
+
+
+def cmd_notify(a):
+    kind, rest = a.kind, a.rest
+    if kind == "test":
+        r = api("notify")
+        return finish("Sent a test message." if r["sent"] else "No channel is set up yet. See: nightshift --help")
+    if kind == "off":
+        value = {}
+    elif kind == "ntfy" and len(rest) == 1 and re.match(r"https?://", rest[0]):
+        value = {"ntfy": rest[0]}
+    elif kind == "telegram" and len(rest) == 1:
+        value = {"telegram": {"token": getpass.getpass("Bot token: "), "chat": rest[0]}}
+    elif kind == "command" and rest:
+        value = {"command": rest if any("{text}" in x for x in rest) else [*rest, "{text}"]}
+    else:
+        die("usage: nightshift notify ntfy URL | telegram CHAT | command CMD ARG... | test | off")
+    r = api("notify", set=value)
+    finish("Sent a test message. That is where you will hear from it." if r["sent"] else "Notifications from %s are off." % host())
+
+
+# ---------- moving projects and sessions
+
+def git(top, *args, env=None, check=True):
+    p = subprocess.run(["git", "-C", top, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env={**os.environ, **(env or {})})
+    if check and p.returncode:
+        die("git %s failed: %s" % (args[0], p.stderr.decode(errors="replace").strip()))
+    return p.stdout.decode(errors="replace").strip() if not p.returncode else None
+
+
+def project(cwd):
+    return git(cwd, "rev-parse", "--show-toplevel", check=False) or cwd
+
+
+# Commit everything that git doesn't ignore, without touching the branch, the index or the files.
+SNAPSHOT = r"""
+snapshot() {
+  local idx tree; idx=$(mktemp)
+  cp "$(git rev-parse --git-path index)" "$idx" 2>/dev/null || rm -f "$idx"
+  GIT_INDEX_FILE=$idx git add -A -- . ':(exclude).claude/worktrees' 2>/dev/null
+  tree=$(GIT_INDEX_FILE=$idx git write-tree); rm -f "$idx"
+  if [ "$tree" = "$(git rev-parse 'HEAD^{tree}')" ]; then git rev-parse HEAD; else
+    GIT_AUTHOR_NAME=nightshift GIT_AUTHOR_EMAIL=nightshift@localhost GIT_COMMITTER_NAME=nightshift GIT_COMMITTER_EMAIL=nightshift@localhost \
+      git commit-tree "$tree" -p HEAD -m "nightshift: uncommitted changes"
+  fi
+}
+"""
+
+PREPARE = r"""set -e
+if [ -e "$1/.git" ]; then
+  if [ "$(git -C "$1" config nightshift.copy)" = true ] || [ "$2" = replace ]; then git -C "$1" config nightshift.copy true; exit; fi
+  echo "$1 is already a git repository there, and nightshift did not put it there. Add --replace to put this computer's version in its place. What it holds now is kept under refs/nightshift/backup." >&2; exit 1
+fi
+if [ -d "$1" ] && [ -n "$(ls -A "$1")" ]; then echo "$1 exists there and is not a git repository" >&2; exit 1; fi
+mkdir -p "$1"; git init -q "$1"; git -C "$1" config nightshift.copy true"""
+
+RECEIVE = "set -e\n" + SNAPSHOT + r"""
+top=$1 branch=$2 origin=$3 name=$4 email=$5; cd "$top"
+if git rev-parse -q --verify HEAD >/dev/null; then
+  now=$(snapshot)
+  if [ "$(git rev-parse HEAD "$now^{tree}")" != "$(git rev-parse -q --verify refs/nightshift/last/head; git rev-parse -q --verify 'refs/nightshift/last/snap^{tree}')" ]; then
+    keep=refs/nightshift/backup/$(date +%Y%m%d-%H%M%S); git update-ref "$keep" "$now"
+    echo "The copy there had changes of its own. They are kept as $keep"
+  fi
+  git reset -q --hard; git clean -fdq
+fi
+if [ -n "$branch" ]; then git checkout -q -f -B "$branch" refs/nightshift/in/head; else git checkout -q -f --detach refs/nightshift/in/head; fi
+git restore --source=refs/nightshift/in/snap --worktree -- :/
+git update-ref refs/nightshift/last/head refs/nightshift/in/head; git update-ref refs/nightshift/last/snap refs/nightshift/in/snap
+if [ -n "$origin" ]; then git remote set-url origin "$origin" 2>/dev/null || git remote add origin "$origin"; fi
+[ -z "$name" ] || git config user.name "$name"; [ -z "$email" ] || git config user.email "$email"
+"""
+
+
+def same_paths():
+    """Give the host this computer's home path, so everything a conversation mentions points to the right place there too."""
+    code, _, _ = ssh(r"""[ -d "$1" ] || mkdir -p "$1" 2>/dev/null || sudo -n install -d -o "$(id -un)" -g "$(id -gn)" "$(dirname "$1")" "$1" 2>/dev/null""", HOME, check=False)
+    if code:
+        die("projects keep the same path on both machines, so the host needs a folder %s. Create it there once:\n  sudo mkdir -p %s && sudo chown $USER %s" % ((shlex.quote(HOME),) * 3))
+
+
+def push_repo(top, replace):
+    for r in api("state")["runs"]:
+        if r["state"] in ("working", "blocked") and (r["dir"] + "/").startswith(top + "/"):
+            die("%s is already working in %s there. Stop it first: nightshift stop %s" % (r["name"], top, r["name"]))
+    head = git(top, "rev-parse", "HEAD")
+    snap = subprocess.run(["bash", "-c", "set -e\n" + SNAPSHOT + "snapshot"], cwd=top, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+    origin = git(top, "remote", "get-url", "origin", check=False) or ""
+    if re.match(r"https?://[^/]*@", origin):
+        origin = re.sub(r"//[^/]*@", "//", origin)
+        say("The remote's address holds a password or token. That part was not copied.")
+    ssh(PREPARE, top, "replace" if replace else "")
+    say("Sending %s with its commits and %s" % (os.path.basename(top), "uncommitted changes" if snap != head else "no uncommitted changes"))
+    git(top, "push", "-q", "--force", "--no-verify", "%s:%s" % (host(), top), snap + ":refs/nightshift/in/snap", head + ":refs/nightshift/in/head",
+        env={"GIT_SSH_COMMAND": " ".join(map(shlex.quote, ssh_command()[:-1]))})
+    note = ssh(RECEIVE, top, git(top, "symbolic-ref", "--short", "-q", "HEAD", check=False) or "", origin,
+               git(top, "config", "user.name", check=False) or "", git(top, "config", "user.email", check=False) or "")
+    if note:
+        say(note)
+    ignored = (git(top, "ls-files", "-oi", "--exclude-standard", "--directory", check=False) or "").splitlines()
+    secret = [f for f in ignored if re.search(r"(^|/)\.env|\.local$|\.pem$|\.key$", f)]
+    if secret:
+        say("Not copied, because git ignores them: %s. Add --with PATH to bring one along." % ", ".join(secret[:8]))
+
+
+def tar_from(folder, items):
+    return subprocess.Popen(["tar", "-C", folder, "--no-xattrs", "-czf", "-", "--", *items], stdout=subprocess.PIPE, env={**os.environ, "COPYFILE_DISABLE": "1"})
+
+
+def untar_there(tar, script, *args):
+    p = subprocess.run([*ssh_command(), remote("set -e; " + script, *args)], stdin=tar.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if tar.wait() or p.returncode:
+        die("copying failed: " + p.stderr.decode(errors="replace").strip()[-300:])
+
+
+def copy(paths):
+    """Copy files or folders as they are, to the same place on the host."""
+    rel = []
+    for p in map(os.path.abspath, paths):
+        if not p.startswith(HOME + "/") or not os.path.exists(p):
+            die("can only copy things that exist inside %s: %s" % (HOME, p))
+        rel.append(os.path.relpath(p, HOME))
+    untar_there(tar_from(HOME, rel), 'mkdir -p "$1"; tar -C "$1" --no-same-owner -xzf -', HOME)
+
+
+def push_files(path, replace=False):
+    if not (path + "/").startswith(HOME + "/"):
+        die("only folders inside %s can move, and this is %s" % (HOME, path))
+    same_paths()
+    top = git(path, "rev-parse", "--show-toplevel", check=False)
+    if top and git(top, "rev-parse", "-q", "--verify", "HEAD", check=False):
+        return push_repo(top, replace)
+    if path == HOME:
+        return say("No files copied, because this is your home folder. Add --files DIR to bring a project along.")
+    size = int(subprocess.run(["du", "-sk", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.split()[0]) / 1024
+    if size > MAX_MB:
+        return say("No files copied: %s is not a git repository and is %d MB. Add --files DIR to bring part of it along." % (path, size))
+    _, there, _ = ssh('[ -d "$1" ] && ls -A "$1" | head -1', path, check=False)
+    if there and not replace:
+        return say("No files copied: %s already exists there, and without git there is no safe way to merge. Add --replace to copy over it." % path)
+    say("Sending %s (%.1f MB)" % (os.path.basename(path), size))
+    copy([path])
+
+
+def folder(cwd):
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def find_session(ref):
+    ref = ref or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if ref:
+        hits = glob.glob("%s/*/%s*.jsonl" % (PROJECTS, glob.escape(ref)))
+    else:
+        hits = sorted(glob.glob("%s/%s/*.jsonl" % (PROJECTS, folder(os.getcwd()))), key=os.path.getmtime)[-1:]
+    if len(hits) != 1:
+        die("more than one session matches %s" % ref if hits else "there is no saved conversation for %s yet" % (ref or "this folder"), "problem" if hits else "empty")
+    return hits[0]
+
+
+def session_cwd(path):
+    """The folder the session is in now, which can differ from where it started."""
+    cwd = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '"cwd"' in line:
+                try:
+                    cwd = json.loads(line).get("cwd") or cwd
+                except ValueError:
+                    pass
+    return cwd or die("this session has no folder yet")
+
+
+def cmd_move(a):
+    path = find_session(a.session)
+    sid = os.path.basename(path)[:-6]
+    cwd = session_cwd(path)
+    if not (cwd + "/").startswith(HOME + "/"):
+        die("the session runs in %s, and only folders inside %s can move" % (cwd, HOME))
+    same_paths()
+    if not a.no_files:
+        for d in dict.fromkeys([cwd, *map(os.path.abspath, a.files)]):
+            push_files(d, a.replace)
+    if getattr(a, "with"):
+        copy(getattr(a, "with"))
+    ssh('mkdir -p "$1"', cwd)
+    say("Sending the conversation (%.1f MB)" % (os.path.getsize(path) / 1e6))
+    untar_there(tar_from(os.path.dirname(path), [sid + ".jsonl"] + ([sid] if os.path.isdir(path[:-6]) else [])),
+                'd=~/.claude/projects/$1; mkdir -p "$d"; tar -C "$d" --no-same-owner -xzf -', folder(cwd))
+    prompt = ("[This session has just moved from the user's computer to %s, a machine that stays on. Paths under %s are the same, and the project files "
+              "came along as they were, uncommitted changes included. Files that git ignores did not: dependencies, build output, .env. Processes "
+              "that were running before, and the other computer's MCP servers, plugins and command-line tools, are not here. Check before you rely "
+              "on one.]\n\n%s" % (host(), HOME, a.message or "Continue where you left off."))
+    r = api("run", name=a.name or os.path.basename(cwd) + "-" + sid[:4], dir=cwd, resume=sid, prompt=prompt, mode=a.mode, model=a.model)["run"]
+    say("The session on this computer is unchanged. Stop using it, or the two will drift apart.")
+    started(r)
+
+
+def cmd_back(a):
+    run = api("log", id=a.name, limit=1)["run"]
+    if run["state"] in ("working", "blocked"):
+        die("%s is still %s. Stop it first: nightshift stop %s" % (run["name"], "working" if run["state"] == "working" else "waiting for you", run["name"]))
+    if not run.get("session"):
+        die("%s has no conversation yet" % run["name"])
+    cwd, sid, branch, lines = run["dir"], run["session"], None, []
+    if os.path.isdir(cwd) and git(cwd, "rev-parse", "-q", "--verify", "HEAD", check=False):
+        top = project(cwd)
+        there = ssh("set -e\n" + SNAPSHOT + r"""cd "$1" 2>/dev/null && [ -e .git ] || exit 0; s=$(snapshot); git update-ref "refs/nightshift/out/$2" "$s"; echo "$s" """, top, run["id"])
+        if there and git(top, "merge-base", "--is-ancestor", there, "HEAD", check=False) is not None:
+            lines.append("The project has no new changes.")
+        elif there:
+            branch, n = "nightshift/" + run["name"], 1
+            while git(top, "rev-parse", "-q", "--verify", "refs/heads/" + branch, check=False):
+                n += 1
+                branch = "nightshift/%s-%d" % (run["name"], n)
+            git(top, "fetch", "-q", "%s:%s" % (host(), top), "refs/nightshift/out/%s:refs/heads/%s" % (run["id"], branch),
+                env={"GIT_SSH_COMMAND": " ".join(map(shlex.quote, ssh_command()[:-1]))})
+            lines.append("Its work is on the branch %s. Your own files are unchanged.\n  git diff HEAD...%s" % (branch, branch))
+    else:
+        lines.append("Its files stay in %s there, because this computer has no git repository at that path." % cwd)
+    local = cwd if os.path.isdir(cwd) else HOME
+    dst = "%s/%s" % (PROJECTS, folder(local))
+    with tempfile.TemporaryDirectory() as tmp:
+        get = subprocess.Popen([*ssh_command(), remote('set -e; cd "$(dirname "$(ls -t ~/.claude/projects/*/"$1".jsonl | head -1)")"; tar -czf - "$1.jsonl" $([ -d "$1" ] && echo "$1")', sid)],
+                               stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        x = subprocess.run(["tar", "-C", tmp, "-xzf", "-"], stdin=get.stdout)
+        if get.wait() or x.returncode:
+            die("copying the conversation failed")
+        new, old = "%s/%s.jsonl" % (tmp, sid), "%s/%s.jsonl" % (dst, sid)
+        if os.path.exists(old):
+            with open(new, "rb") as fresh, open(old, "rb") as mine:
+                if not fresh.read().startswith(mine.read()):
+                    die("this computer's copy of the conversation has moved on since, so it was left alone: " + old)
+        os.makedirs(dst, exist_ok=True)
+        subprocess.run(["cp", "-R", tmp + "/.", dst], check=True)
+    lines.append("Continue the conversation here:\n  cd %s && claude --resume %s" % (shlex.quote(local), sid))
+    finish("\n".join(lines), session=sid, cwd=local, branch=branch)
+
+
+# ---------- installing
+
+CHECK = r"""
+say() { printf '%s=%s\n' "$1" "$2"; }
+export PATH="$PATH:$HOME/.local/bin"
+say os "$(uname -s)"; say host "$(uname -n)"; say path "$PATH"
+say python "$(python3 -c 'import sys, zoneinfo; print(int(sys.version_info >= (3, 9)))' 2>/dev/null)"
+say calendar "$(command -v systemd-analyze)"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+systemctl --user show-environment >/dev/null 2>&1 && say user_units 1
+say git "$(command -v git)"
+say claude "$(command -v claude)"
+claude agents --json --all >/dev/null 2>&1 && say agents 1
+claude auth status 2>/dev/null | grep -q '"loggedIn": *true' && say login 1
+[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] || loginctl enable-linger 2>/dev/null
+[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] && say linger 1
+true
+"""
+
+INSTALL = r"""set -e
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+umask 077; mkdir -p ~/.nightshift ~/nightshift ~/.config/systemd/user; cd ~/.nightshift; tar --no-same-owner -xzf -
+sed "s|@PATH@|$1|" nightshift.service > ~/.config/systemd/user/nightshift.service; rm nightshift.service
+rm -f sock; systemctl --user daemon-reload; systemctl --user enable -q nightshift; systemctl --user restart nightshift
+for i in $(seq 25); do echo '{"op":"state"}' | python3 nightshift.py call 2>/dev/null | grep -q '"ok"' && exit; sleep 0.2; done
+journalctl --user -u nightshift -n 20 --no-pager >&2; exit 1"""
+
+
+def cmd_setup(a):
+    name = a.host or host()
+    if name.startswith("-"):
+        die("that is not a host name: " + name)
+    say("Connecting to %s" % name)
+    p = subprocess.run([*ssh_command(name), "bash -lc " + shlex.quote(CHECK)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    has = dict(re.findall(r"^(\w+)=(.*)$", p.stdout.decode(errors="replace"), re.M))
+    if "os" not in has:
+        reason = (p.stderr.decode(errors="replace").strip().splitlines() or ["no answer"])[-1]
+        die("could not reach %s: %s\nCheck that `ssh %s` works without a password (ssh-copy-id %s)." % (name, reason, name, name), "offline")
+    wrong = []
+    if has["os"] != "Linux" or not has["calendar"] or not has.get("user_units"):
+        wrong.append("nightshift needs Linux with systemd there")
+    if has["python"] != "1":
+        wrong.append("Python 3.9 or newer is missing: sudo apt install python3")
+    if not has["git"]:
+        wrong.append("git is missing: sudo apt install git")
+    if not has["claude"]:
+        wrong.append("Claude Code is missing: curl -fsSL https://claude.ai/install.sh | bash")
+    elif not has.get("agents"):
+        wrong.append("its Claude Code is too old to run background sessions: claude update")
+    if wrong:
+        die("%s is not ready yet:\n%s" % (name, "\n".join("  - " + w for w in wrong)))
+    say("Installing the service")
+    tar = tar_from(ROOT + "/server", ["nightshift.py", "nightshift.service"])
+    p = subprocess.run([*ssh_command(name), remote(INSTALL, has["path"])], stdin=tar.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if tar.wait() or p.returncode:
+        die("the service did not start:\n" + p.stderr.decode(errors="replace").strip()[-1500:])
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "w") as fh:
+        json.dump({"host": name}, fh)
+    if not has.get("linger"):
+        say("One thing is left to do there, or the service stops when nobody is signed in: sudo loginctl enable-linger $USER")
+    if not has.get("login"):
+        say("Claude is not signed in there. Run: nightshift login")
+    finish("nightshift is running on %s." % has["host"], host=name, login=bool(has.get("login")))
+
+
+def cmd_uninstall(a):
+    if not as_json and sys.stdin.isatty() and input("Remove nightshift, its schedules and its settings from %s? [y/N] " % host()).lower() != "y":
+        return
+    ssh(r"""export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+systemctl --user disable -q --now nightshift; rm -rf ~/.config/systemd/user/nightshift.service ~/.nightshift; systemctl --user daemon-reload""")
+    os.path.exists(CONFIG) and os.unlink(CONFIG)
+    finish("Removed. The folder ~/nightshift and the conversations are still there.")
+
+
+# ---------- command line
+
+def main():
+    global as_json
+    argv = sys.argv[1:]
+    if argv[:1] == ["--json"]:
+        as_json, argv = True, argv[1:]
+    if argv[:1] == ["api"]:         # the plugin's way in: one request on stdin
+        return print(json.dumps(request({"client_home": HOME, "tz": timezone(), **json.load(sys.stdin)})))
+    ap = argparse.ArgumentParser(prog="nightshift", usage=__doc__)
+    sub = ap.add_subparsers(dest="cmd")
+
+    def command(name, fn, *positional):
+        p = sub.add_parser(name)
+        p.set_defaults(fn=fn)
+        for x in positional:
+            p.add_argument(x.strip("?"), nargs="?" if x.endswith("?") else None)
+        return p
+    command("ls", cmd_ls)
+    command("setup", cmd_setup, "host?")
+    p = command("run", cmd_run, "prompt")
+    p.add_argument("--when", default="now")
+    p.add_argument("--name", default="")
+    p.add_argument("--here", action="store_true", help="copy this project over and work in it")
+    p.add_argument("--dir", default="", help="a folder on the host (default: ~/nightshift)")
+    p.add_argument("--limit", type=int, default=0, help="stop after this many minutes")
+    p.add_argument("--tz", default="")
+    p.add_argument("--quiet", action="store_true", help="only notify when the report needs you")
+    p.add_argument("--send-report", action="store_true", help="put Claude's report in the notification")
+    p.add_argument("--replace", action="store_true", help="replace a task of that name, or the project's copy on the host")
+    m = command("move", cmd_move, "session?")
+    m.add_argument("-m", "--message", default="", help="what to do next (default: continue)")
+    m.add_argument("--name", default="")
+    m.add_argument("--files", action="append", default=[], metavar="DIR", help="another project folder to bring along")
+    m.add_argument("--with", action="append", default=[], metavar="PATH", help="a file git ignores, such as .env, to bring along")
+    m.add_argument("--no-files", action="store_true", help="move the conversation only")
+    m.add_argument("--replace", action="store_true", help="replace the project's copy on the host")
+    for q in (p, m):
+        q.add_argument("--model", default="", help="for example opus, sonnet or haiku")
+        q.add_argument("--mode", default="auto", help="auto, acceptEdits, plan or dontAsk")
+    for name in ("now", "pause", "resume", "delete"):
+        command(name, cmd_task, "name")
+    for name in ("stop", "remove"):
+        command(name, cmd_session, "name")
+    command("reply", cmd_session, "name", "text")
+    command("log", cmd_log, "name").add_argument("-f", "--follow", action="store_true")
+    command("open", cmd_open, "name")
+    command("back", cmd_back, "name")
+    command("trust", cmd_trust, "name")
+    command("login", cmd_login)
+    command("notes", cmd_notes)
+    p = command("notify", cmd_notify, "kind")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    command("uninstall", cmd_uninstall)
+    a = ap.parse_args(argv or ["ls"])
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

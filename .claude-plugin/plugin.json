@@ -1,0 +1,24 @@
+{
+  "name": "nightshift",
+  "version": "0.1.0",
+  "description": "Run Claude Code tasks on a machine that stays on: start them now or on a schedule, move the session you are in, and see what needs you above the prompt.",
+  "author": { "name": "nightshift contributors" },
+  "license": "MIT",
+  "keywords": ["background", "schedule", "remote", "raspberry-pi", "ssh", "notifications"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "band": {
+      "type": "string",
+      "title": "Line above the prompt",
+      "description": "auto: only when something runs, finished or needs you. always: also shows what is next. off: never.",
+      "options": ["auto", "always", "off"],
+      "default": "auto"
+    },
+    "notifications": {
+      "type": "boolean",
+      "title": "Desktop notifications",
+      "description": "Notify through your terminal when a task finishes or needs you.",
+      "default": true
+    }
+  }
+}

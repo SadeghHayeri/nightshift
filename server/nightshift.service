@@ -1,0 +1,18 @@
+[Unit]
+Description=nightshift: scheduled and long-running Claude Code sessions
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/env python3 -u %h/.nightshift/nightshift.py serve
+Environment=PATH=@PATH@
+Restart=always
+RestartSec=5
+# Claude Code's supervisor runs inside this unit. Restarting the service must not end the sessions.
+KillMode=process
+# Sessions get out of the way of whatever else this machine does.
+Nice=10
+CPUWeight=20
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=default.target
