@@ -2,7 +2,7 @@
 """nightshift: run Claude Code tasks on a machine that stays on.
 
   nightshift setup HOST              install or update the service on HOST (anything ssh accepts)
-  nightshift                         what is running, scheduled and finished
+  nightshift                         what needs you, what is scheduled, and what ran
   nightshift run "do this"           start a task there now
   nightshift run "do this" --when "sundays 11:17"
                                      or later, or again and again
@@ -15,8 +15,8 @@
   nightshift log NAME [-f]           what a session is doing or has reported
   nightshift reply NAME "text"       answer it, or continue a finished one
   nightshift open NAME               open the live session in this terminal
-  nightshift stop|remove NAME
-  nightshift now|pause|resume|delete TASK
+  nightshift stop|dismiss|remove NAME
+  nightshift now|pause|resume|archive|restore|delete TASK
 
   nightshift trust NAME|DIR          let Claude work in a folder there (asked once per project)
   nightshift login                   sign Claude in there
@@ -59,13 +59,19 @@ def die(text, kind="problem"):
 
 # ---------- talking to the host
 
-def host():
+def settings():
+    """{"default": name, "hosts": {name: {"ssh": what ssh accepts}}}. Only the default is used today, but the file has room for more."""
     try:
         with open(CONFIG) as fh:
-            saved = json.load(fh).get("host")
+            return json.load(fh)
     except (OSError, ValueError):
-        saved = None
-    return os.environ.get("NIGHTSHIFT_HOST") or saved or die("choose a machine first: nightshift setup HOST", "setup")
+        return {}
+
+
+def host():
+    saved = settings()
+    return os.environ.get("NIGHTSHIFT_HOST") or saved.get("hosts", {}).get(saved.get("default"), {}).get("ssh") \
+        or die("choose a machine first: nightshift setup HOST", "setup")
 
 
 def ssh_command(name=None):
@@ -115,21 +121,38 @@ def when(t):
     return ("in " + n if d > 0 else n + " ago") + time.strftime("  (%a %d %b %H:%M)", time.localtime(t))
 
 
+def row(r):
+    note = "trust its folder: nightshift trust " + r["name"] if r["state"] == "untrusted" else r.get("activity") if r["state"] == "working" else r.get("summary")
+    mark = MARK["blocked"] if r["level"] == "action" and not r["closed"] else MARK.get(r["state"], "?")
+    say("  %s %-28s %-28s %s" % (mark, r["name"], when(r["ended"] or r["started"]), (note or r["state"])[:90]))
+
+
 def cmd_ls(a):
     s = api("state")
-    say("Scheduled on %s" % s["host"])
+    recurring = {t["name"] for t in s["tasks"] if not t["once"]}
+    wanting = [r for r in s["runs"] if r["level"] == "action" and not r["closed"]]
+    if wanting:
+        say("Needs you")
+        for r in wanting:
+            row(r)
+        say("")
+    say("Schedules on %s" % s["host"])
+    archived = [t["name"] for t in s["tasks"] if t.get("archived")]
     for t in s["tasks"]:
-        say("  %-28s %-22s %s" % (t["name"], t["when"], "paused" if not t["enabled"] else when(t["next"])))
-        if t.get("error"):
-            say("    the last start failed: " + t["error"].splitlines()[0])
-    if not s["tasks"]:
+        if not t.get("archived"):
+            say("  %-28s %-22s %-8s %s" % (t["name"], t["when"], "".join("–" if x["result"] == "skipped" else MARK.get(x["result"], "?") for x in t["recent"]),
+                                           when(t["next"]) if t["enabled"] else "paused"))
+            if t.get("error"):
+                say("    the last start failed: " + t["error"].splitlines()[0])
+    if len(archived) == len(s["tasks"]):
         say("  nothing yet")
-    say("\nSessions")
-    for r in s["runs"][:15]:
-        note = {"blocked": "needs you: %s" % (r.get("waiting") or "a question"), "untrusted": "trust its folder: nightshift trust " + r["name"],
-                "working": r.get("activity") or "working"}.get(r["state"], r.get("summary") or r["state"])
-        say("  %s %-28s %-28s %s" % (MARK.get(r["state"], "?"), r["name"], when(r["ended"] or r["started"]), note[:90]))
-    if not s["runs"]:
+    if archived:
+        say("  archived: " + ", ".join(archived))
+    say("\nTasks")
+    single = [r for r in s["runs"] if r["task"] not in recurring]
+    for r in single[:15]:
+        row(r)
+    if not single:
         say("  nothing yet")
     if s["login"].get("ok") is False:
         say("\nClaude is signed out there. Run: nightshift login")
@@ -178,7 +201,7 @@ def cmd_run(a):
     if a.here:
         where = project(os.getcwd())
         push_files(where, a.replace)
-    r = api("run", prompt=prompt, name=a.name, dir=where, model=a.model, mode=a.mode, limit=a.limit, quiet=a.quiet, send_report=a.send_report,
+    r = api("run", prompt=prompt, name=a.name, dir=where, model=a.model, mode=a.mode, limits={"minutes": a.limit}, quiet=a.quiet, send_report=a.send_report,
             when=a.when, tz=a.tz or timezone(), replace=a.replace)
     if "run" in r:
         return started(r["run"])
@@ -190,12 +213,13 @@ def cmd_task(a):
     r = api("task", name=a.name, action={"now": "run"}.get(a.cmd, a.cmd))
     if "run" in r:
         return started(r["run"])
-    finish({"pause": "Paused %s.", "resume": "Resumed %s.", "delete": "Deleted the schedule of %s."}[a.cmd] % a.name)
+    finish({"pause": "Paused %s.", "resume": "Resumed %s.", "archive": "Archived %s. It no longer runs.", "restore": "Restored %s.",
+            "delete": "Deleted the schedule of %s."}[a.cmd] % a.name)
 
 
 def cmd_session(a):
     r = api("session", id=a.name, action=a.cmd, text=getattr(a, "text", None))["run"]
-    finish({"stop": "Stopped %s.", "remove": "Removed %s.", "reply": "Sent to %s."}[a.cmd] % r["name"], run=r)
+    finish({"stop": "Stopped %s.", "dismiss": "Dismissed %s.", "remove": "Removed %s.", "reply": "Sent to %s."}[a.cmd] % r["name"], run=r)
 
 
 def cmd_open(a):
@@ -523,7 +547,7 @@ def cmd_setup(a):
         die("the service did not start:\n" + p.stderr.decode(errors="replace").strip()[-1500:])
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     with open(CONFIG, "w") as fh:
-        json.dump({"host": name}, fh)
+        json.dump({"default": name, "hosts": {name: {"ssh": name}}}, fh)
     if not has.get("linger"):
         say("One thing is left to do there, or the service stops when nobody is signed in: sudo loginctl enable-linger $USER")
     if not has.get("login"):
@@ -567,7 +591,7 @@ def main():
     p.add_argument("--dir", default="", help="a folder on the host (default: ~/nightshift)")
     p.add_argument("--limit", type=int, default=0, help="stop after this many minutes")
     p.add_argument("--tz", default="")
-    p.add_argument("--quiet", action="store_true", help="only notify when the report needs you")
+    p.add_argument("--quiet", action="store_true", help="tell me only when it needs me")
     p.add_argument("--send-report", action="store_true", help="put Claude's report in the notification")
     p.add_argument("--replace", action="store_true", help="replace a task of that name, or the project's copy on the host")
     m = command("move", cmd_move, "session?")
@@ -580,9 +604,9 @@ def main():
     for q in (p, m):
         q.add_argument("--model", default="", help="for example opus, sonnet or haiku")
         q.add_argument("--mode", default="auto", help="auto, acceptEdits, plan or dontAsk")
-    for name in ("now", "pause", "resume", "delete"):
+    for name in ("now", "pause", "resume", "archive", "restore", "delete"):
         command(name, cmd_task, "name")
-    for name in ("stop", "remove"):
+    for name in ("stop", "dismiss", "remove"):
         command(name, cmd_session, "name")
     command("reply", cmd_session, "name", "text")
     command("log", cmd_log, "name").add_argument("-f", "--follow", action="store_true")

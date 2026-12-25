@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { Desk, Draft, Log, Note, View } from '../types'
+import type { Desk, Draft, Log, Note, Tab, View } from '../types'
 
 const EMPTY: Desk = {
   phase: 'loading', problem: '', at: 0, asked: 0, skew: 0, rev: '', host: '', work: '', isSignedIn: true, runs: [], tasks: [],
@@ -14,8 +14,9 @@ export const newDraft = (part: Partial<Omit<Draft, 'first' | 'round'>> = {}): Dr
   return { ...whole, first: { prompt: whole.prompt, when: whole.when }, round: 0 }
 }
 
-const desk = atom({ plugin: 'nightshift', key: 'desk' } as const, EMPTY, { shape: 'desk-1' })
+const desk = atom({ plugin: 'nightshift', key: 'desk' } as const, EMPTY, { shape: 'desk-2' })
 const view = atom({ plugin: 'nightshift', key: 'view' } as const, { at: 'list' } as View, { shape: 'view-1' })
+const tab = atom({ plugin: 'nightshift', key: 'tab' } as const, 'inbox' as Tab)
 const draft = atom({ plugin: 'nightshift', key: 'draft' } as const, newDraft(), { shape: 'draft-2' })
 const log = atom({ plugin: 'nightshift', key: 'log' } as const, { id: '', events: [] } as Log, { shape: 'log-1' })
 const note = atom({ plugin: 'nightshift', key: 'note' } as const, null as Note, { shape: 'note-1' })
@@ -40,6 +41,13 @@ export function getView($: EngineInterface): Promise<View> {
 }
 export async function setView($: EngineInterface, change: (old: View) => View): Promise<void> {
   await update($, view, change)
+}
+
+export function getTab($: EngineInterface): Promise<Tab> {
+  return read($, tab)
+}
+export async function setTab($: EngineInterface, change: (old: Tab) => Tab): Promise<void> {
+  await update($, tab, change)
 }
 
 export function getDraft($: EngineInterface): Promise<Draft> {

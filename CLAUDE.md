@@ -8,7 +8,7 @@ nightshift is a Claude Code plugin (a "mod" with a hooks module) plus a command-
 
 ```
 claude plugin validate .          # manifest, hooks module, and $.state keys against types/index.d.ts (a missing-icon warning is expected)
-claude plugin test .              # tests/mod.test.tsx; takes about a second and has no filter for a single test
+claude plugin test .              # tests/mod.test.tsx; takes a few seconds and has no filter for a single test
 tests/run.sh                      # all Python tests in parallel (JOBS=4); Linux only
 python3 -m unittest tests.test_server.Service.test_stop     # one Python test, from the repository root
 
@@ -16,9 +16,9 @@ claude --plugin-dir .             # try the plugin with your own machine
 NIGHTSHIFT_HOST=homelab NIGHTSHIFT_SSH=$PWD/tests/demo_ssh.py claude --plugin-dir .     # with a pretend, read-only host
 ```
 
-- On macOS `tests/run.sh` stops with `xargs: command line cannot be assembled, too long`. `python3 -m unittest tests.test_server tests.test_move` works there, but skips all but the three `Phrases` tests: `Service` needs `systemd-analyze`, and `Move` needs unprivileged user namespaces (`unshare -Urm`). Say so when a change to `server/` or `bin/` could not be tested.
+- On macOS `tests/run.sh` stops with `xargs: command line cannot be assembled, too long`. `python3 -m unittest tests.test_server tests.test_move` works there, but skips all but the `Phrases` tests: `Service` needs `systemd-analyze`, and `Move` needs unprivileged user namespaces (`unshare -Urm`). Say so when a change to `server/` or `bin/` could not be tested.
 - `tests/run.sh` finds tests by regex in the two modules it names. A new test file has to be added there.
-- `tsconfig.json` extends `.claude-plugin/types/tsconfig.json`, which is git-ignored and written by Claude Code when it loads the plugin through `--plugin-dir`. `tsc -p .` works only after that.
+- `tsconfig.json` extends `.claude-plugin/types/tsconfig.json`, which is git-ignored and written by Claude Code when it loads the plugin through `--plugin-dir`. `tsc --noEmit -p .` works only after that, and reports two errors about `tool.run` in `register.tsx` that come from the generated MCP tool types.
 - The service on a real host is a copy. Changes to `server/` take effect after `bin/nightshift setup HOST` (or `/ns setup HOST`), which also restarts it.
 
 ## Architecture
@@ -38,13 +38,34 @@ There are three programs in two languages, joined by JSON:
 
 - Service replies are `{"ok": …}` or `{"error": text, "kind"?: …}`. With `--json`, the tool prints one object per line: `{"say"}` for steps, then `{"done"}` or `{"error", "kind"}`. The plugin acts on `kind`: `setup` shows the first-run screen, `empty` means there is no conversation to move, anything else while polling counts as offline.
 - `Run` and `Task` in `types/index.d.ts` mirror the dictionaries the service builds. Nothing checks that they agree.
+- `op_state` sends a selection (`worth_showing()`): everything active or waiting, the last 8 runs of each schedule, and the last 40 others.
 - `receipt()` in `hooks/pane.tsx` picks lines of the tool's output by how they begin (`Not copied`, `No files`, `The copy there`, `The remote's`). Rewording those messages in `bin/nightshift` drops them from what the user sees after a move.
 - The time phrases are parsed only by `expression()` in the service, but are described in `HELP` there, in the tool's docstring, in `TOOLS` in `register.tsx` and in the README.
 - The service depends on the wording of Claude Code's output (`backgrounded · <8 hex digits>`, `not trusted`, `No job` or `No session`) and on `claude agents --json --all`. `tests/fake_claude.py` imitates these, so change both together.
 
+### What a report means: `state` and `level`
+
+`state` is what Claude Code says about a session. `level` is what it means for the user (`nothing`, `fyi`, `action`), and is what the band, the inbox and the notifications go by. A session chooses its level with a `<nightshift level=…>` tag at the very end of its report. `LEVELS` in the service asks for it, `outcome()` reads and hides it, and `meaning()` decides when there is none: a report without a tag is `fyi`, a real question is `action`.
+
+- Claude Code also reports `blocked` for a finished session whose report leaves something open. If there is a tag, the service counts it as `done`; otherwise such a session would look like it waits forever.
+- An `action` is open until `closed` is set, by the user (`dismiss`) or by a newer finished run of the same schedule. A schedule stops a waiting run and starts the next (`in_the_way()`); only a working one makes it skip. Skips and failed starts are kept in the task's `misses` and shown through `history()`.
+- When the wording of `LEVELS` changes, try it on real reports with `claude -p`, also with a small model: they tend to turn finished results into questions.
+- "Seen" is known per computer, not on the host: `seenAt` in `$.store`.
+
+### Made to grow
+
+- **More hosts:** the tool's config is `{"default", "hosts": {name: {"ssh"}}}`, though only the default is used. In the pane the host's name stands beside the tabs, where a choice between hosts would go.
+- **Models:** `model` is any provider's id, not one of a list. The form offers `MODELS` and whatever the task has.
+- **Limits:** `limits` is an object. A new kind goes into `LIMITS` in the service, `Limits` in the types and a flag of the tool. The service refuses kinds it does not know, so that a limit is never silently dropped by an older host.
+- **Stored state:** `upgrade()` brings an older `state.json` up to date when the service starts.
+
+### In the pane
+
+Claude Code keeps the cursor where the person moved it, by the element's key. So `go()` takes the key to start on, and a row that can be in several lists has the tab in its key (`rowKey()`). A key that nothing in the pane listens to goes to the prompt and takes the cursor along.
+
 ### How the plugin keeps up
 
-`tick()` runs every 5 seconds in every open Claude Code window. Windows compete for a versioned `polled` key in `$.store`; the winner asks the host, stores the answer under `desk`, and the others `adopt()` it. Only the winner sends the desktop notification. The service hashes its state into `rev` and answers `same: true` when nothing changed, so a field that changes on every request would defeat this: keep such fields out of `op_state`'s body.
+`tick()` runs every 5 seconds in every open Claude Code window. Windows compete for a versioned `polled` key in `$.store`; the winner asks the host, stores the answer under `desk-2` (`KEPT`; raise the number when `Desk` changes), and the others `adopt()` it. Only the winner sends the desktop notification. The service hashes its state into `rev` and answers `same: true` when nothing changed, so a field that changes on every request would defeat this: keep such fields out of `op_state`'s body.
 
 Times in `Run` and `Task` are seconds on the host's clock; `$.clock.now()` is milliseconds on this computer's. Compare them through `hostNow()` or `desk.skew`.
 

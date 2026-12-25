@@ -1,10 +1,13 @@
 import type { EngineInterface } from 'claude-code'
 
-import type { Desk, Log, Run, Task, View } from '../types'
+import type { Desk, Log, Run, Tab, Task, View } from '../types'
 import { count, date, gist, isActive, needsYou } from './format'
-import { getBusy, getDesk, getDraft, getIsOpen, getNow, getSeenAt, setBusy, setConfirm, setDesk, setDraft, setIsOpen, setLog, setMoved, setNote, setNow, setSeenAt, setView, newDraft } from './state'
+import { getBusy, getDesk, getDraft, getIsOpen, getNote, getNow, getSeenAt, setBusy, setConfirm, setDesk, setDraft, setIsOpen, setLog, setMoved, setNote, setNow, setSeenAt, setTab, setView, newDraft } from './state'
 
 export const PANE = 'nightshift'
+
+/** Where the sessions of this computer share what the host said. The number goes up when `Desk` changes. */
+const KEPT = 'desk-2'
 
 /** A failure to put in front of the person. */
 export class Problem extends Error {
@@ -97,7 +100,7 @@ export async function tick($: EngineInterface): Promise<void> {
 async function adopt($: EngineInterface): Promise<void> {
   const seen = Number((await $.store.get('seenAt')) ?? 0)
   if (seen > (await getSeenAt($))) await setSeenAt($, () => seen)
-  const held = (await $.store.get('desk')) as Desk | undefined
+  const held = (await $.store.get(KEPT)) as Desk | undefined
   const known = await getDesk($)
   if (!held || held.asked <= known.asked || (held.rev === known.rev && held.phase === known.phase)) return
   await setDesk($, () => held)
@@ -107,7 +110,7 @@ async function adopt($: EngineInterface): Promise<void> {
 /** Ask the host how things are. `isShared` when this session asks for all of them. */
 export async function refresh($: EngineInterface, isShared = false): Promise<void> {
   const mine = await getDesk($)
-  const held = mine.at ? undefined : ((await $.store.get('desk')) as Desk | undefined)
+  const held = mine.at ? undefined : ((await $.store.get(KEPT)) as Desk | undefined)
   const known = held?.at ? { ...held, asked: 0 } : mine        // a new session starts from what the last one knew
   const at = await $.clock.now()
   let next: Desk
@@ -124,13 +127,18 @@ export async function refresh($: EngineInterface, isShared = false): Promise<voi
     next = { ...known, phase: isUnset ? 'setup' : 'offline', problem: said(error), asked: at }
   }
   if (known !== mine || next.rev !== known.rev || next.phase !== known.phase || next.problem !== known.problem) await setDesk($, () => next)
-  await $.store.set('desk', next)
+  await $.store.set(KEPT, next)
   if (next.phase !== 'ready') return
   if (!(await $.store.get('seenAt'))) await look($)      // everything that finished before nightshift came is old news
   if (next.rev !== known.rev) await announce($, known, next, isShared)
 }
 
-/** The person has seen what finished. */
+/** Forget the host, so that another one starts clean. */
+export async function forget($: EngineInterface): Promise<void> {
+  await $.store.delete(KEPT)
+}
+
+/** The person has seen what there is. News goes away, and what needs them shrinks to a number. */
 export async function look($: EngineInterface): Promise<void> {
   const known = await getDesk($)
   const time = (await $.clock.now()) / 1000 + known.skew
@@ -149,9 +157,8 @@ export function news(before: Desk, after: Desk): Run[] {
 
   return after.runs.filter(run => {
     const was = before.runs.find(old => old.id === run.id)
-    const isNew = was ? was.state !== run.state : (run.ended ?? run.started) > since - 5
 
-    return isNew && run.state !== 'working' && run.state !== 'stopped' && !run.all_good
+    return (was ? was.since !== run.since : run.since > since - 5) && (needsYou(run) || run.level === 'fyi')
   })
 }
 
@@ -193,14 +200,23 @@ export async function act($: EngineInterface, label: string, job: () => Promise<
   }
 }
 
+/** Send an answer from wherever the person is, and say so there: the pane may be closed. */
+export async function answer($: EngineInterface, run: Run, text: string): Promise<void> {
+  await act($, 'Sending', async () => { await ask($, 'session', { id: run.id, action: 'reply', text }) })
+  const told = await getNote($)
+  $.ui.toast(told?.isError ? told.text : `Sent to ${run.name}`)
+}
+
 async function show($: EngineInterface, to: View): Promise<void> {
   await setNote($, () => null)
   await setConfirm($, () => '')
   await setView($, () => to)
 }
 
-export async function go($: EngineInterface, to: View): Promise<void> {
+/** Show something else in the pane, with the cursor on `key`: Claude Code leaves it where the person moved it, which may be gone. */
+export async function go($: EngineInterface, to: View, key?: string): Promise<void> {
   await show($, to)
+  if (key) await $.ui.focus({ requestId: PANE, key }).catch(() => undefined)
   if (to.at === 'run') await readLog($, to.id)
 }
 
@@ -213,7 +229,8 @@ export async function readLog($: EngineInterface, id: string): Promise<void> {
   }
 }
 
-export async function openPane($: EngineInterface, to: View = { at: 'list' }): Promise<void> {
+export async function openPane($: EngineInterface, to: View = { at: 'list' }, tab?: Tab): Promise<void> {
+  if (tab) await setTab($, () => tab)
   await setIsOpen($, () => true)
   await setNow($, () => 0)
   await show($, to)       // first, so that the keyboard lands on what this view starts with
@@ -250,7 +267,10 @@ export async function submit($: EngineInterface): Promise<string> {
     await setDraft($, old => ({ ...old, first: { prompt: '', when: old.when }, round: old.round + 1 }))
     throw new Problem('Write what Claude should do first')
   }
-  const flags = ['--when', d.when || 'now', ...(d.model ? ['--model', d.model] : []), ...(d.isQuiet ? ['--quiet'] : []),
+  // What the form does not show stays as it was.
+  const old = d.editing ? (await getDesk($)).tasks.find(task => task.name === d.editing) : undefined
+  const kept = old ? ['--mode', old.mode, ...(old.limits.minutes ? ['--limit', String(old.limits.minutes)] : []), ...(old.send_report ? ['--send-report'] : [])] : []
+  const flags = ['--when', d.when || 'now', ...kept, ...(d.model ? ['--model', d.model] : []), ...(d.isQuiet ? ['--quiet'] : []),
     ...(d.where === 'here' ? ['--here'] : d.where ? ['--dir', d.where] : []), ...(d.editing ? ['--name', d.editing, '--replace'] : [])]
   const a = await work($, ['run', ...flags, '--', d.prompt], text => setBusy($, () => text)).catch(async (error: unknown) => {
     await setDraft($, old => ({ ...old, first: { prompt: old.prompt, when: old.when }, round: old.round + 1 }))
@@ -258,7 +278,10 @@ export async function submit($: EngineInterface): Promise<string> {
   })
   await setDraft($, () => newDraft())
   if (a.run) await go($, { at: 'run', id: a.run.id })
-  else await go($, { at: 'list' })
+  else {
+    await setTab($, () => (a.task?.once ? 'tasks' : 'schedules'))
+    await go($, { at: 'list' })
+  }
 
   return a.task ? `${a.task.name} is scheduled.` : ''
 }

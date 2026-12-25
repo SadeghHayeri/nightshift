@@ -4,9 +4,9 @@ Run Claude Code tasks on a machine that stays on, without leaving Claude Code.
 
 Start a long task, or schedule one, on a Raspberry Pi, a home server or a VPS. Move the session you are in over there and close the lid. A line above your prompt tells you what finished and what needs you.
 
-![The line above the prompt](docs/band.png)
+![A question above the prompt, with its answers](docs/band.png)
 
-![The pane: what needs you, what is working, what is scheduled](docs/list.png)
+![The inbox: what needs you, what is new, what is working, what is next](docs/list.png)
 
 ## Install
 
@@ -28,7 +28,9 @@ The first task in a folder waits until you trust that folder on the machine, jus
 
 | Type | To |
 | --- | --- |
-| `/ns` | see what is running, scheduled, finished and waiting for you |
+| `/ns` | open the inbox: what needs you, what is new, what is running |
+| `/ns schedules` | see how every schedule is doing; run, change, pause or archive it |
+| `/ns tasks` | see what ran once |
 | `/ns check the backups` | fill in a new task: when, in which project, with which model |
 | `/ns run check the backups` | start it right away |
 | `/ns move` | move this session there, with its project |
@@ -39,13 +41,31 @@ The first task in a folder waits until you trust that folder on the machine, jus
 
 You can also just ask Claude: "check our dependencies every Sunday on the server, and only tell me if something is wrong". It has tools to start, schedule, read and steer tasks, and to move the session. They go through Claude Code's normal permission questions.
 
-![A report in the pane](docs/report.png)
+![A report that ends with a question](docs/report.png)
+
+### What you hear about
+
+Most runs need nothing from you, so each one ends by saying what its report means:
+
+| | You see | It goes away |
+| --- | --- | --- |
+| **Nothing** | only a ✔ in its history | at once |
+| **News** | one message, and a line above the prompt | when you have looked, or after a day |
+| **Needs you** | a question above the prompt, with its answers | when you answer or dismiss it, or when a newer run has finished. After you have seen it, only a number stays |
+
+In an empty prompt, press the number of an answer, then press it again to send it. A schedule never waits for you: if its last run still has a question open, the next one starts anyway, and is told if you dismissed that question. A session that fails or runs into its time limit is always news.
+
+### Schedules
+
+![The schedules, with how their latest runs went](docs/schedules.png)
+
+The marks are the latest runs, the newest at the right: ✔ finished, ✻ needs you, ✘ failed, – skipped. A run is skipped when the one before it is still working. Pausing keeps a schedule in the list. Archiving takes it out, with its history, until you restore it; from there you can also delete it.
 
 ### When
 
 `in 2 hours`, `tomorrow 9:00`, `every day at 9:00`, `sundays 11:17`, `weekdays 18:00`, `every 6 hours`, `monthly`, `2027-01-15 09:00`, or a systemd calendar expression. The form shows the next two dates while you type. Times are in your computer's time zone. A run that was missed because the machine was off starts when it is back.
 
-A recurring task is shown its previous report, so it can say what changed. Choose "only if something needs me", and a report that starts with "All good:" sends no notification.
+A recurring task is shown its previous report, so it can say what changed. Choose "only when it needs me" if you don't want its news either.
 
 ### Moving a session
 
@@ -70,7 +90,7 @@ nightshift notify command /path/to/script
 nightshift notify test
 ```
 
-They carry the task's name and state. Claude's report is left out, because it may quote your code. `nightshift run --send-report` includes it.
+You get one for news and one when something needs you. They carry the task's name and state. Claude's report and its question are left out, because they may quote your code. `nightshift run --send-report` includes them.
 
 Remote Control is on for these sessions, so you can also open them in the Claude app on your phone. To turn it off, set `"remote_control": false` in `~/.nightshift/config.json` on the machine.
 

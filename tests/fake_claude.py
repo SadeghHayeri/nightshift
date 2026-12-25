@@ -38,6 +38,10 @@ if args[0] == "--bg":
     if word in ("finish", "good"):
         write(db[rid]["sessionId"], "assistant", {"finish": "**Two** things changed.\n\nDetails.", "good": "All good: nothing new."}[word])
         db[rid]["state"] = "done"
+    elif word in ("nothing", "news", "decide", "stuck"):
+        level, choices = {"nothing": ("nothing", ""), "news": ("fyi", "")}.get(word, ("action", ' choices="Keep it | Drop it"'))
+        write(db[rid]["sessionId"], "assistant", 'The report.\n\n<nightshift level="%s"%s>About `%s`</nightshift>' % (level, choices, word))
+        db[rid]["state"] = "blocked" if word == "stuck" else "done"
     elif word == "linger":
         write(db[rid]["sessionId"], "assistant", "Done, though it does not show.")
         db[rid]["status"] = "idle"

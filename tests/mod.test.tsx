@@ -3,11 +3,14 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Run, Task } from '../types'
 
 const NOW = 1_800_000_000
+const LEVEL = { working: null, blocked: 'action', untrusted: 'action', done: 'fyi', failed: 'fyi', stopped: 'nothing' } as const
 const run = (part: Partial<Run>): Run => ({
-  id: 'aaaaaaaa', name: 'one', prompt: 'Do it', dir: '/home/me/api', model: '', kind: 'once', task: null, state: 'working', started: NOW - 600, ended: null, session: 's', ...part,
+  id: 'aaaaaaaa', name: 'one', prompt: 'Do it', dir: '/home/me/api', model: '', kind: 'once', task: null, state: 'working', started: NOW - 600, ended: null, session: 's',
+  since: part.ended ?? NOW - 600, level: LEVEL[part.state ?? 'working'],
+  choices: [], closed: null, limits: {}, ...part,
 })
 const task = (part: Partial<Task>): Task => ({
-  name: 'weekly', prompt: 'Look around', dir: '/home/me/nightshift', model: '', quiet: false, when: 'sundays 11:17', tz: 'UTC', once: false, enabled: true, next: NOW + 7200, ...part,
+  name: 'weekly', prompt: 'Look around', dir: '/home/me/nightshift', model: '', mode: 'auto', limits: {}, quiet: false, send_report: false, when: 'sundays 11:17', tz: 'UTC', once: false, enabled: true, next: NOW + 7200, recent: [], ...part,
 })
 
 type Asked = Record<string, unknown> & { op: string }
@@ -98,34 +101,123 @@ test('a finished session is announced once, and shown until the person looks', a
   await ui.unmount()
 })
 
-test('what needs the person comes first, and a quiet all-good says nothing', async ($, on) => {
+test('what needs the person gets a card to answer from, and a routine result says nothing', async ($, on) => {
   const { host, clock } = stage(on, { runs: [run({ id: 'b1', name: 'check' }), run({ id: 'b2', name: 'ask' })] })
   await begin($, clock)
-  host.runs = [run({ id: 'b1', name: 'check', state: 'done', ended: NOW + 5, summary: 'All good: nothing new', all_good: true }), run({ id: 'b2', name: 'ask', state: 'blocked', summary: 'Which database?' })]
+  host.runs = [run({ id: 'b1', name: 'check', state: 'done', ended: NOW + 5, summary: 'Nothing new', level: 'nothing' }),
+    run({ id: 'b2', name: 'ask', state: 'done', ended: NOW + 5, level: 'action', summary: 'Keep the old cluster, or drop it?', choices: ['Keep it', 'Drop it'] })]
   host.rev = 'r2'
   await clock.advance(60_000)
-  expect(host.toasts).toEqual(['✻ ask needs you: Which database?'])
+  expect(host.toasts).toEqual(['✻ ask needs you: Keep the old cluster, or drop it?'])
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(words(await ui.drawn())).toContain('needs you: Which database?')
+  const text = words(await ui.drawn())
+  for (const word of ['ask', 'Keep the old cluster, or drop it?', 'Keep it', 'Drop it', 'read more', 'later']) expect(text).toContain(word)
+  expect(text).not.toContain('Nothing new')
+  // One stray digit must not answer.
+  await ui.press({ key: 'answer-Drop it' })
+  expect(host.asked.some(a => a.op === 'session')).toBe(false)
+  expect(words(await ui.drawn())).toContain('press again to send: Drop it')
+  await ui.press({ key: 'answer-Drop it' })
+  await clock.settle()
+  expect(host.asked.find(a => a.op === 'session')).toEqual({ op: 'session', id: 'b2', action: 'reply', text: 'Drop it' })
   await ui.unmount()
 })
 
-test('the pane lists everything, on every surface', async ($, on) => {
-  const { clock } = stage(on, { runs: [run({ activity: 'Bash(ls)' }), run({ id: 'cc', name: 'two', state: 'untrusted' })], tasks: [task({})] })
+test('nothing stays in the way: a seen question shrinks to a number, and news goes away', async ($, on) => {
+  const { host, clock } = stage(on, { runs: [run({ id: 'q', name: 'ask', state: 'done', ended: NOW - 60, level: 'action', summary: 'Drop it?' }), run({ id: 'n', name: 'news', state: 'done', ended: NOW - 50, summary: 'Two tests fail' })] })
+  await begin($, clock)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(words(await ui.drawn())).toContain('Drop it?')
+  await ui.press({ key: 'later' })
+  await clock.settle()
+  const text = words(await ui.drawn())
+  expect(text).toContain('1 needs you')
+  expect(text).not.toContain('Drop it?')
+  expect(text).not.toContain('Two tests fail')
+  host.runs = [run({ id: 'n2', name: 'news', state: 'done', ended: NOW + 100, summary: 'Three tests fail' })]
+  host.rev = 'r2'
+  await clock.advance(120_000)
+  expect(words(await ui.drawn())).toContain('Three tests fail')
+  await ui.unmount()
+})
+
+test('news nobody looked at is gone after a day', async ($, on) => {
+  const { clock } = stage(on, { runs: [run({ id: 'a', name: 'fresh', state: 'done', ended: NOW - 80_000, summary: 'Two tests fail' }), run({ id: 'b', name: 'stale', state: 'done', ended: NOW - 90_000, summary: 'One test fails' })] }, { seenAt: NOW - 200_000 })
+  await begin($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const text = words(await ui.drawn())
+  expect(text).toContain('Two tests fail')
+  expect(text).not.toContain('One test fails')
+  await ui.unmount()
+})
+
+test('the inbox, the schedules and the tasks are apart, on every surface', async ($, on) => {
+  const { clock } = stage(on, {
+    runs: [run({ activity: 'Bash(ls)' }), run({ id: 'cc', name: 'two', state: 'untrusted' }), run({ id: 'dd', name: 'ancient', state: 'done', level: 'nothing', ended: NOW - 9000 }), run({ id: 'ee', name: 'weekly', task: 'weekly', state: 'done', level: 'nothing', ended: NOW - 9000 })],
+    tasks: [task({ recent: [{ at: NOW - 9000, result: 'done', id: 'ee' }] }), task({ name: 'stuck', recent: [{ at: 1, result: 'done' }, { at: 2, result: 'skipped', why: 'x' }, { at: 3, result: 'skipped', why: 'x' }] }), task({ name: 'later', once: true }), task({ name: 'gone', archived: true })],
+  })
   await begin($, clock)
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    const text = words(await ui.drawn())
-    for (const word of ['Needs you', 'two', 'Working', 'one', 'Scheduled', 'weekly', 'in 2h', 'new task']) expect(text).toContain(word)
+    let text = words(await ui.drawn())
+    for (const word of ['Needs you', 'two', 'Working', 'one', 'Next', 'weekly', 'in 2h', 'new task']) expect(text).toContain(word)
+    expect(text).not.toContain('ancient')
+    await ui.press({ key: 'tab-schedules' })
+    text = words(await ui.drawn())
+    for (const word of ['weekly', 'sundays 11:17', 'stuck', 'skipped 2 times', '1 archived']) expect(text).toContain(word)
+    for (const word of ['ancient', 'later', 'gone']) expect(text).not.toContain(word)
+    await ui.press({ key: 'all' })
+    expect(words(await ui.drawn())).toContain('gone')
+    await ui.press({ key: 'tab-tasks' })
+    text = words(await ui.drawn())
+    for (const word of ['Coming up', 'later', 'Running', 'one', 'Earlier', 'ancient']) expect(text).toContain(word)
+    expect(text).not.toContain('weekly')
+    await ui.press({ key: 'tab-inbox' })
     await ui.unmount()
   }
+})
+
+test('a schedule shows what its runs came to, and is paused, archived and only then deleted', async ($, on) => {
+  const weekly = task({ recent: [{ at: NOW - 90000, result: 'done', id: 'ee' }, { at: NOW - 9000, result: 'skipped', why: 'its previous run was still working' }] })
+  const { host, clock } = stage(on, { runs: [run({ id: 'ee', name: 'weekly', task: 'weekly', state: 'done', level: 'nothing', ended: NOW - 89000, summary: 'Same as last week' })], tasks: [weekly] })
+  await begin($, clock)
+  await $.command.run(typed('schedules'))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'schedules-task-weekly' })
+  const text = words(await ui.drawn())
+  for (const word of ['Same as last week', 'its previous run was still working', 'pause', 'archive']) expect(text).toContain(word)
+  expect(text).not.toContain('delete')
+  await ui.press({ key: 'past-ee' })
+  await ui.press({ key: 'do-back' })
+  expect(words(await ui.drawn())).toContain('Latest runs')
+  host.tasks = [{ ...weekly, archived: true }]
+  host.rev = 'r2'
+  await ui.press({ key: 'do-archive' })
+  await clock.settle()
+  expect(host.asked.find(a => a.op === 'task')).toEqual({ op: 'task', name: 'weekly', action: 'archive' })
+  const after = words(await ui.drawn())
+  for (const word of ['Archived', 'restore', 'delete']) expect(after).toContain(word)
+  expect(after).not.toContain('run now')
+  await ui.unmount()
+})
+
+test('changing a schedule keeps what the form does not show', async ($, on) => {
+  const { host, clock } = stage(on, { tasks: [task({ model: 'claude-custom-1', mode: 'plan', limits: { minutes: 30 }, send_report: true })] })
+  await begin($, clock)
+  await $.command.run(typed('weekly'))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'do-edit' })
+  await ui.press({ key: 'send' })
+  await clock.settle()
+  expect(host.jobs[0]).toEqual(['run', '--when', 'sundays 11:17', '--mode', 'plan', '--limit', '30', '--send-report', '--model', 'claude-custom-1', '--name', 'weekly', '--replace', '--', 'Look around'])
+  await ui.unmount()
 })
 
 test('a session shows its report, takes a reply, and is removed on the second press', async ($, on) => {
   const { host, clock } = stage(on, { runs: [run({ state: 'done', ended: NOW - 60 })] })
   await begin($, clock)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'run-aaaaaaaa' })
+  await ui.press({ key: 'inbox-run-aaaaaaaa' })
   expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('All **done**.')
   await ui.input({ key: 'reply-aaaaaaaa', text: 'And the tests?' })
   await clock.settle()
@@ -194,7 +286,7 @@ const KNOWN = {
 }
 
 test('a session opened away from the network still shows what the last one knew', async ($, on) => {
-  const { host, clock } = stage(on, { isUp: false }, { desk: KNOWN })
+  const { host, clock } = stage(on, { isUp: false }, { 'desk-2': KNOWN })
   await begin($, clock)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const text = words(await ui.drawn())
@@ -208,7 +300,7 @@ test('a session opened away from the network still shows what the last one knew'
 })
 
 test('what finished while no session was open is told when one opens', async ($, on) => {
-  const { host, clock } = stage(on, { runs: [run({ state: 'done', ended: NOW - 60, summary: 'Finished overnight' })] }, { desk: KNOWN })
+  const { host, clock } = stage(on, { runs: [run({ state: 'done', ended: NOW - 60, summary: 'Finished overnight' })] }, { 'desk-2': KNOWN })
   await begin($, clock)
   expect(host.toasts).toEqual(['✔ one finished: Finished overnight'])
 })

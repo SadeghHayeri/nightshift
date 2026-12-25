@@ -1,14 +1,16 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Run, Task } from '../types'
+import type { Run, Tab, Task } from '../types'
 import { drawBand } from './band'
 import { ask, moveSession, openPane, Problem, readLog, refresh, said, setNotifications, takeOver, tick, work } from './desk'
 import type { Done } from './desk'
-import { gist, needsYou, until } from './format'
+import { gist, needsYou, pastText, until } from './format'
 import { bringBack, drawPane, receipt, setUp } from './pane'
 import { getDesk, getIsOpen, getMoved, getView, setDraft, newDraft } from './state'
 
-const USAGE = `/ns                      what runs, what is scheduled, what needs you
+const USAGE = `/ns                      what needs you, what is new, what runs
+/ns schedules            every schedule: how it is doing, pause, archive
+/ns tasks                what ran once
 /ns <what to do>         a new task, ready to start or schedule
 /ns run <what to do>     start it right away
 /ns move [what is next]  move this session there, with its project
@@ -18,6 +20,7 @@ const USAGE = `/ns                      what runs, what is scheduled, what needs
 /ns setup <ssh host>     choose the machine, or update nightshift on it
 /ns login                sign Claude in there`
 
+const TASK_ACTIONS = ['run_now', 'pause', 'resume', 'archive', 'restore', 'delete']
 const NAME = { type: 'string', description: 'The name of the session or task, as status lists it' }
 const TOOLS = [
   {
@@ -39,7 +42,7 @@ const TOOLS = [
         when: { type: 'string', description: 'Default: now. Or: in 2 hours, tomorrow 9:00, every day at 9:00, sundays 11:17, weekdays 18:00, every 6 hours, 2027-01-15 09:00, or a systemd calendar expression. In the user\'s time zone.' },
         project: { type: 'string', description: 'Default: none. "here" copies the current project over, uncommitted changes included, and works in it. Or the path of a folder that is already on that machine.' },
         model: { type: 'string', description: 'opus, sonnet, haiku or fable. Leave out for that machine\'s default.' },
-        only_if_needed: { type: 'boolean', description: 'For recurring checks: notify the user only when the report needs their attention' },
+        only_if_needed: { type: 'boolean', description: 'Tell the user only when they have to decide or do something, and not about other news. Routine results are never announced, so this is rarely needed.' },
         limit_minutes: { type: 'number', description: 'Stop it after this long' },
         replace: { type: 'boolean', description: 'Replace the scheduled task of the same name' },
       },
@@ -55,11 +58,11 @@ const TOOLS = [
   },
   {
     name: 'control',
-    description: 'Steer a session or scheduled task on the user\'s always-on machine (nightshift). For a session: stop, reply (needs text; continues a finished session or answers a waiting one), remove. For a scheduled task: run_now, pause, resume, delete.',
+    description: 'Steer a session or scheduled task on the user\'s always-on machine (nightshift). For a session: stop, reply (needs text; continues a finished session or answers a waiting one), dismiss (what it asks for needs no answer), remove. For a scheduled task: run_now, pause, resume, archive (stops it and keeps its history), restore, delete.',
     inputSchema: {
       type: 'object',
       required: ['name', 'action'],
-      properties: { name: NAME, action: { type: 'string', enum: ['stop', 'reply', 'remove', 'run_now', 'pause', 'resume', 'delete'] }, text: { type: 'string', description: 'The message, for reply' } },
+      properties: { name: NAME, action: { type: 'string', enum: ['stop', 'reply', 'dismiss', 'remove', ...TASK_ACTIONS] }, text: { type: 'string', description: 'The message, for reply' } },
     },
     searchHint: 'stop, answer, pause or delete a background session or schedule',
   },
@@ -71,14 +74,18 @@ const TOOLS = [
   },
 ]
 
-const line = (run: Run) => `- ${run.name}: ${needsYou(run) ? 'needs the user' : run.state}. ${gist(run)} (${run.dir}${run.task ? `, from the schedule ${run.task}` : ''})`
+const line = (run: Run) => `- ${run.name}: ${needsYou(run) ? 'needs the user' : run.state}. ${gist(run)}${needsYou(run) && run.choices.length ? ` [${run.choices.join(' | ')}]` : ''} (${run.dir}${run.task ? `, from the schedule ${run.task}` : ''})`
 
 async function statusText($: EngineInterface): Promise<string> {
   await refresh($)
   const known = await getDesk($)
   if (known.phase !== 'ready') throw new Problem(known.problem)
   const time = await $.clock.now()
-  const tasks = known.tasks.map(task => `- ${task.name}: ${task.when} (${task.tz}), ${until(task, known, time)}. ${task.prompt.slice(0, 160)}`)
+  const tasks = known.tasks.map(task => {
+    const last = task.recent[task.recent.length - 1]
+
+    return `- ${task.name}: ${task.when} (${task.tz}), ${until(task, known, time)}.${last ? ` Last run: ${last.result}, ${pastText(last, known)}.` : ''} ${task.prompt.slice(0, 160)}`
+  })
 
   return [`On ${known.host}${known.isSignedIn ? '' : ' (Claude is signed out there: the user has to run /ns login)'}`,
     'Sessions:', ...(known.runs.length ? known.runs.slice(0, 25).map(line) : ['none']), 'Scheduled:', ...(tasks.length ? tasks : ['none'])].join('\n')
@@ -94,7 +101,7 @@ async function serve($: EngineInterface, name: string, input: Record<string, unk
   }
   if (name === 'control') {
     const action = text('action')
-    const isTask = ['run_now', 'pause', 'resume', 'delete'].includes(action)
+    const isTask = TASK_ACTIONS.includes(action)
     await (isTask
       ? ask($, 'task', { name: text('name'), action: action === 'run_now' ? 'run' : action })
       : ask($, 'session', { id: text('name'), action, text: text('text') }))
@@ -121,7 +128,7 @@ export const register: Register = (on, options) => {
     // A session without tools (--tools "") refuses these. The rest works without them.
     for (const spec of TOOLS) await $.tool.register(spec).catch(() => undefined)
     if (!e.isInteractive) return started
-    await $.command.register({ name: 'nightshift', aliases: ['ns'], description: 'Claude Code tasks on your always-on machine: see, start, schedule, move this session', argumentHint: '[what to do | move | back <name>]', immediate: true })
+    await $.command.register({ name: 'nightshift', aliases: ['ns'], description: 'Claude Code tasks on your always-on machine: see, start, schedule, move this session', argumentHint: '[what to do | schedules | tasks | move | back <name>]', immediate: true })
       .catch(() => $.command.register({ name: 'nightshift', description: 'Claude Code tasks on your always-on machine', immediate: true }))
     $.clock.every(5000, () => tick($))
     $.clock.every(4000, async () => {
@@ -163,11 +170,16 @@ export const register: Register = (on, options) => {
     const step = (text: string) => $.ui.status(text)
     try {
       if (!first) {
-        await openPane($)
+        await openPane($, { at: 'list' }, 'inbox')
 
         return {}
       }
       if (first === 'help') return tell(USAGE)
+      if (!rest && (first === 'schedules' || first === 'tasks')) {
+        await openPane($, { at: 'list' }, first as Tab)
+
+        return {}
+      }
       if (first === 'login') {
         await takeOver($, ['login'])
 

@@ -21,7 +21,7 @@ class Move(unittest.TestCase):
         shutil.copy(HERE + "/../server/nightshift.py", self.remote + "/.nightshift/")
         self.write(self.remote + "/.nightshift/config.json", json.dumps({"claude": HERE + "/fake_claude.py"}))
         self.write(self.remote + "/trust-all", "")
-        self.write(self.home + "/.config/nightshift/config.json", '{"host": "box"}')
+        self.write(self.home + "/.config/nightshift/config.json", '{"default": "box", "hosts": {"box": {"ssh": "box"}}}')
         self.env = {"HOME": self.home, "REMOTE": self.remote, "PATH": os.environ["PATH"], "LANG": "C.UTF-8", "NIGHTSHIFT_SSH": HERE + "/fake_ssh.sh",
                     "GIT_CONFIG_GLOBAL": self.home + "/.gitconfig", "GIT_SSH_VARIANT": "ssh"}
         self.write(self.home + "/.gitconfig", "[user]\nname = Test\nemail = test@example.com\n[init]\ndefaultBranch = main\n")
@@ -133,6 +133,18 @@ class Move(unittest.TestCase):
         self.assertNotIn("changes of its own", said)        # nothing happened there since
         self.assertEqual(self.read(self.remote + "/code/api/.env"), "KEY=1\n")
         self.assertEqual(os.listdir(self.home + "/.ssh"), [])
+
+    def test_the_list(self):
+        self.tool("run", "--name", "one", "--", "decide it")
+        self.tool("run", "--name", "every", "--when", "daily", "--limit", "30", "--", "nothing")
+        for _ in range(50):
+            p = subprocess.run([sys.executable, TOOL], env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            if "Needs you" in p.stdout:
+                break
+            time.sleep(0.2)
+        self.assertRegex(p.stdout, r"(?s)Needs you\n  ✻ one .*About decide.*Schedules on .*  every .*Tasks\n  ✻ one ")
+        self.assertEqual(self.tool("dismiss", "one")[0]["text"], "Dismissed one.")
+        self.assertIn("no longer runs", self.tool("archive", "every")[0]["text"])
 
     def test_problems_are_told_apart(self):
         ask = '{"op": "state"}'

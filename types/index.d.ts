@@ -1,3 +1,9 @@
+/** What a report means for the person: silence, news that is shown once, or something they have to decide or do. */
+export type Level = 'nothing' | 'fyi' | 'action'
+
+/** What a session may use before it is stopped. The service refuses a limit it does not know. */
+export type Limits = { minutes?: number }
+
 /** A session on the host, as the service reports it. Times are Unix seconds on the host's clock. */
 export type Run = {
   id: string
@@ -10,25 +16,42 @@ export type Run = {
   state: 'working' | 'blocked' | 'untrusted' | 'done' | 'failed' | 'stopped'
   started: number
   ended: number | null
+  /** When it came into this state. */
+  since: number
+  /** Null while it works. */
+  level: Level | null
+  /** Short answers to offer for an `action`. */
+  choices: string[]
+  /** Who closed an `action` without answering it: `you`, or a newer run of the same schedule. */
+  closed: string | null
+  limits: Limits
   session?: string | null
   waiting?: string | null
   summary?: string
   activity?: string
-  all_good?: boolean
 }
+
+/** One of the latest runs of a schedule, or one that did not happen, and why. */
+export type Past = { at: number; result: Run['state'] | 'skipped'; level?: Level | null; id?: string; why?: string }
 
 export type Task = {
   name: string
   prompt: string
   dir: string
   model: string
+  mode: string
+  limits: Limits
   quiet: boolean
+  send_report: boolean
   when: string
   tz: string
   once: boolean
   enabled: boolean
   next: number | null
+  archived?: boolean
   error?: string | null
+  /** Oldest first. */
+  recent: Past[]
 }
 
 /** What this computer knows about the host. */
@@ -52,9 +75,11 @@ export type Desk = {
 export type Event = { who: 'you' | 'claude' | 'tool'; text: string }
 export type Log = { id: string; events: Event[] }
 
+export type Tab = 'inbox' | 'schedules' | 'tasks'
+
 export type View =
   | { at: 'list'; isAll?: boolean }
-  | { at: 'run'; id: string; isFull?: boolean }
+  | { at: 'run'; id: string; isFull?: boolean; isFromTask?: boolean }
   | { at: 'task'; name: string }
   | { at: 'new' }
 
@@ -81,6 +106,7 @@ declare module 'claude-code' {
     nightshift: {
       desk: Shaped<Desk>
       view: Shaped<View>
+      tab: Tab
       draft: Shaped<Draft>
       log: Shaped<Log>
       note: Shaped<Note>

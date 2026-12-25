@@ -40,6 +40,25 @@ class Phrases(unittest.TestCase):
         with self.assertRaises(ns.Problem):
             ns.expression("daily", "Nowhere/Town; rm", NOON)
 
+    def test_outcome(self):
+        text, said = ns.outcome('Report.\n\n<nightshift level="action" choices="Keep it a week | Drop it">Keep the *old* `db_1`\n or drop it?</nightshift>\n')
+        self.assertEqual((text, said), ("Report.", {"level": "action", "line": "Keep the old db_1 or drop it?", "choices": ["Keep it a week", "Drop it"]}))
+        self.assertEqual(ns.outcome('```\n<nightshift level="nothing">Same as before</nightshift>\n```')[0], "Same as before")
+        self.assertEqual(ns.outcome('<nightshift level="fyi" choices="a | b">x y</nightshift>')[1]["choices"], [])
+        for plain in ("Just a report", 'I wrote <nightshift level="fyi">x</nightshift> into the file.', '<nightshift level="urgent">x</nightshift>'):
+            self.assertEqual(ns.outcome(plain), (plain, None))
+        # Only the tag at the end counts, not one that is quoted before it.
+        self.assertEqual(ns.outcome('See <nightshift level="action">a</nightshift>.\n<nightshift level="nothing">b</nightshift>')[1]["line"], "b")
+
+    def test_state_of_an_earlier_version(self):
+        old = {"tasks": {"t": {"name": "t", "limit": 5, "quiet": True}, "new": {"name": "new", "limits": {}, "quiet": True}}, "runs": {"a": {"state": "done", "started": 1, "ended": 2, "limit": 0, "all_good": True},
+               "b": {"state": "blocked", "started": 3, "ended": None, "limit": 9}, "c": {"state": "done", "started": 1, "ended": 4}}}
+        new = ns.upgrade(old)
+        self.assertEqual([new["runs"][k]["level"] for k in "abc"], ["nothing", "action", "fyi"])
+        self.assertEqual((new["tasks"]["t"]["limits"], new["runs"]["a"]["limits"], new["runs"]["b"]["since"]), ({"minutes": 5}, {}, 3))
+        self.assertEqual((new["tasks"]["t"]["quiet"], new["tasks"]["new"]["quiet"]), (False, True))
+        self.assertEqual(ns.upgrade({}), {})
+
     def test_headline(self):
         self.assertEqual(ns.headline("---\n## **Two** things `changed`\nmore"), "Two things changed")
 
@@ -111,11 +130,28 @@ class Service(unittest.TestCase):
 
     def test_report_is_sent_on_request_and_quiet_stays_quiet(self):
         self.ok(op="run", prompt="finish it", name="loud", send_report=True)
-        self.ok(op="run", prompt="good", name="hush", quiet=True)
+        self.ok(op="run", prompt="news", name="hush", quiet=True)
         self.until(lambda: self.run_state("loud").get("summary") and self.run_state("hush").get("summary"))
         self.until(lambda: "Two" in self.notices())
-        self.assertTrue(self.run_state("hush")["all_good"])
+        self.assertEqual((self.run_state("hush")["level"], self.run_state("hush")["summary"]), ("nothing", "About news"))
         self.assertNotIn("hush", self.notices())
+
+    def test_levels(self):
+        for word in ("nothing", "news", "decide", "stuck"):
+            self.ok(op="run", prompt=word + " x", name="is-" + word)
+        self.until(lambda: all(self.run_state("is-" + w).get("state") == "done" for w in ("nothing", "news", "decide", "stuck")))      # stuck: Claude Code calls it blocked
+        self.assertEqual([self.run_state("is-" + w)["level"] for w in ("nothing", "news", "decide", "stuck")], ["nothing", "fyi", "action", "action"])
+        self.assertEqual(self.run_state("is-decide")["choices"], ["Keep it", "Drop it"])
+        self.until(lambda: "is-news finished" in self.notices() and "is-decide needs you" in self.notices())
+        self.assertNotIn("is-nothing", self.notices())
+        self.assertNotIn("About", self.notices().split("is-decide needs you")[1].split("==")[0])
+        self.assertEqual(self.ok(op="log", id="is-decide")["events"][-1]["text"], "The report.")
+        # The user closes one, and answers the other.
+        self.ok(op="session", id="is-decide", action="dismiss")
+        self.assertEqual(self.run_state("is-decide")["closed"], "you")
+        self.refused("not waiting", op="session", id="is-decide", action="dismiss")
+        self.ok(op="session", id="is-stuck", action="reply", text="nothing then")
+        self.until(lambda: self.run_state("is-stuck").get("level") == "nothing")
 
     def test_question_and_reply(self):
         self.ok(op="run", prompt="ask me", name="asker")
@@ -191,6 +227,50 @@ class Service(unittest.TestCase):
         self.ok(op="task", name="weekly", action="delete")
         self.refused("no scheduled task", op="task", name="weekly", action="run")
 
+    def test_a_waiting_run_makes_way_for_the_next(self):
+        self.ok(op="run", prompt="ask me", name="hourly", when="every hour", tz=TZ)
+        self.ok(op="task", name="hourly", action="run")
+        self.until(lambda: self.run_state("hourly").get("state") == "blocked")
+        first = self.run_state("hourly")["id"]
+        self.ok(op="run", prompt="nothing new", name="hourly", when="every hour", tz=TZ, replace=True)
+        self.ok(op="task", name="hourly", action="run")
+        mine = lambda: {r["id"]: r for r in self.ok(op="state")["runs"] if r["task"] == "hourly"}
+        self.assertEqual((mine()[first]["state"], mine()[first]["level"]), ("stopped", "action"))        # its question stands until the new run has an answer
+        self.until(lambda: mine()[first]["closed"] == "a newer run")
+        self.assertEqual(self.notices().count("hourly needs you"), 1)
+        # Closing what a run asked for is told to the next one.
+        self.ok(op="run", prompt="decide it", name="hourly", when="every hour", tz=TZ, replace=True)
+        last = self.ok(op="task", name="hourly", action="run")["run"]["id"]
+        self.until(lambda: mine()[last]["level"] == "action")
+        self.ok(op="session", id=last, action="dismiss")
+        self.ok(op="task", name="hourly", action="run")
+        prompts = [s["args"][-1] for s in json.loads(read(self.home + "/fake.json")).values() if "hourly" in s["args"]]
+        self.assertEqual(sum("closed it" in p for p in prompts), 1)
+        self.ok(op="task", name="hourly", action="delete")
+
+    def test_skipped_runs_are_on_record(self):
+        self.ok(op="run", prompt="work long", name="slow", when="*:*:0/3", tz=TZ)
+        slow = lambda: next(t for t in self.ok(op="state")["tasks"] if t["name"] == "slow")
+        self.until(lambda: [x["result"] for x in slow()["recent"]][:3] == ["working", "skipped", "skipped"])
+        self.assertIn("still working", slow()["recent"][1]["why"])
+        self.assertEqual(self.notices().count("slow was skipped"), 1)
+        self.ok(op="task", name="slow", action="archive")
+        self.assertTrue(slow()["archived"])
+        self.ok(op="session", id="slow", action="stop")
+        before = slow()["recent"]
+        time.sleep(4)
+        self.assertEqual(slow()["recent"], before)
+        self.refused("an archived task", op="run", prompt="x", name="slow", when="daily")
+        self.ok(op="task", name="slow", action="pause")
+        self.assertFalse(self.ok(op="task", name="slow", action="restore")["task"]["enabled"])
+        self.assertFalse(slow()["archived"])
+        self.ok(op="task", name="slow", action="delete")
+
+    def test_a_busy_schedule_does_not_push_others_out(self):
+        ns.state["runs"] = {str(i): {"id": str(i), "started": i, "task": "often" if i > 5 else None, "state": "done", "level": "action" if i == 9 else "fyi", "closed": None} for i in range(200)}
+        shown = [int(r["id"]) for r in ns.worth_showing()]
+        self.assertEqual(shown, [*range(199, 191, -1), 9, 5, 4, 3, 2, 1, 0])
+
     def test_timer_fires_once(self):
         soon = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 3))
         self.ok(op="run", prompt="finish on time", name="timer", when=soon, tz="UTC")
@@ -207,6 +287,8 @@ class Service(unittest.TestCase):
         self.refused("time zone", **t, when="daily", tz="x; rm")
         self.refused("permission mode", **t, mode="bypassPermissions")
         self.refused("model name", **t, model="--x")
+        self.refused("limit called dollars", **t, limits={"dollars": 5})
+        self.refused("number of minutes", **t, limits={"minutes": "ten"})
         self.refused("no folder", **t, dir="/nope")
         self.refused("session id", **t, resume="../x")
         self.refused("does not know", op="nope")
