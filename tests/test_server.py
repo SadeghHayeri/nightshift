@@ -248,6 +248,20 @@ class Service(unittest.TestCase):
         self.assertEqual(sum("closed it" in p for p in prompts), 1)
         self.ok(op="task", name="hourly", action="delete")
 
+    def test_a_waiting_run_whose_process_is_gone(self):
+        self.ok(op="run", prompt="ghost", name="haunted", when="every hour", tz=TZ)
+        first = self.ok(op="task", name="haunted", action="run")["run"]["id"]
+        mine = lambda: {r["id"]: r for r in self.ok(op="state")["runs"] if r["task"] == "haunted"}
+        self.until(lambda: mine()[first]["state"] == "blocked")
+        self.assertEqual(mine()[first]["summary"], "Shall I go on?")
+        second = self.ok(op="task", name="haunted", action="run")["run"]["id"]
+        self.until(lambda: mine()[second]["state"] == "blocked")
+        self.assertEqual(mine()[first]["state"], "stopped")      # and it stays so, whatever Claude Code calls it
+        self.ok(op="session", id=second, action="dismiss")
+        time.sleep(2)
+        self.assertEqual([(r["state"], r["level"]) for r in mine().values()], [("stopped", "nothing"), ("stopped", "action")])
+        self.ok(op="task", name="haunted", action="delete")
+
     def test_skipped_runs_are_on_record(self):
         self.ok(op="run", prompt="work long", name="slow", when="*:*:0/3", tz=TZ)
         slow = lambda: next(t for t in self.ok(op="state")["tasks"] if t["name"] == "slow")

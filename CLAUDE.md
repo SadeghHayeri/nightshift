@@ -48,6 +48,7 @@ There are three programs in two languages, joined by JSON:
 `state` is what Claude Code says about a session. `level` is what it means for the user (`nothing`, `fyi`, `action`), and is what the band, the inbox and the notifications go by. A session chooses its level with a `<nightshift level=…>` tag at the very end of its report. `LEVELS` in the service asks for it, `outcome()` reads and hides it, and `meaning()` decides when there is none: a report without a tag is `fyi`, a real question is `action`.
 
 - Claude Code also reports `blocked` for a finished session whose report leaves something open. If there is a tag, the service counts it as `done`; otherwise such a session would look like it waits forever.
+- A session whose process is gone can stay `blocked` in `claude agents` for good, and `claude stop` fails for it. `is_alive()` tells these apart by their missing `pid`.
 - An `action` is open until `closed` is set, by the user (`dismiss`) or by a newer finished run of the same schedule. A schedule stops a waiting run and starts the next (`in_the_way()`); only a working one makes it skip. Skips and failed starts are kept in the task's `misses` and shown through `history()`.
 - When the wording of `LEVELS` changes, try it on real reports with `claude -p`, also with a small model: they tend to turn finished results into questions.
 - "Seen" is known per computer, not on the host: `seenAt` in `$.store`.

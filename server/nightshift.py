@@ -465,6 +465,20 @@ def find(ref):
     return hit
 
 
+def agents():
+    """What Claude Code says of each background session, by id. None if it doesn't answer."""
+    p = claude("agents", "--json", "--all", timeout=30)
+    if p.returncode:
+        return log("claude agents failed:", p.stderr.strip()[-300:])
+    return {a["id"]: a for a in json.loads(p.stdout) if a.get("id")}
+
+
+def is_alive(run):
+    """Whether a session has a process. Claude Code can't stop one that has none, and goes on calling it blocked."""
+    seen = agents()
+    return seen is None or bool(seen.get(run["id"], {}).get("pid"))
+
+
 def stop(run, why="you"):
     with lock:
         run["stopped_by"] = why
@@ -475,7 +489,7 @@ def stop(run, why="you"):
             return save()
         save()
     p = claude("stop", run["id"])
-    if p.returncode and not re.search("No (job|session)", p.stdout + p.stderr):
+    if p.returncode and not re.search("No (job|session)", p.stdout + p.stderr) and is_alive(run):
         raise Problem((p.stderr or p.stdout).strip()[-300:] or "Could not stop it")
     with lock:
         if run["state"] in ACTIVE:
@@ -549,10 +563,9 @@ def meaning(run, new, said):
 
 def watch():
     """Copy each session's state into our runs and announce what changed."""
-    p = claude("agents", "--json", "--all", timeout=30)
-    if p.returncode:
-        return log("claude agents failed:", p.stderr.strip()[-300:])
-    seen = {a["id"]: a for a in json.loads(p.stdout) if a.get("id")}
+    seen = agents()
+    if seen is None:
+        return
     news, changed, now = [], False, time.time()
     with lock:
         for run in state["runs"].values():
@@ -566,6 +579,8 @@ def watch():
                     news.append(run)
                 continue
             new, said = a.get("state") or old, last_said(a.get("sessionId"))
+            if run.get("stopped_by") and not a.get("pid"):
+                new = old               # see is_alive
             if new == "blocked" and said.get("outcome"):            # Claude Code also says this of a finished session whose report leaves something open
                 new = "done"
             if new == "working" and a.get("status") == "idle":      # Claude Code does not always say that such a session is done

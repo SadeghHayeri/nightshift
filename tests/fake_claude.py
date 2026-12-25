@@ -47,6 +47,9 @@ if args[0] == "--bg":
         db[rid]["status"] = "idle"
     elif word == "ask":
         db[rid].update(state="blocked", waitingFor="input needed")
+    elif word == "ghost":           # its process is gone, and it still counts as blocked
+        write(db[rid]["sessionId"], "assistant", "Shall I go on?")
+        db[rid].update(state="blocked", pid=None)
     save()
     print("backgrounded · %s · x" % rid)
 elif args[0] == "agents":
@@ -56,8 +59,10 @@ elif args[0] in ("stop", "rm"):
         sys.exit("No session matching '%s'" % args[1])
     if args[0] == "rm":
         del db[args[1]]
+    elif not db[args[1]]["pid"]:
+        sys.exit("couldn't confirm %s was stopped" % args[1])
     elif db[args[1]]["state"] in ("working", "blocked"):
-        db[args[1]]["state"] = "stopped"
+        db[args[1]].update(state="stopped", pid=None)
     save()
 elif args[0] == "auth":
     print(json.dumps({"loggedIn": True, "loginExpiresAt": "2099-01-01T00:00:00Z"}))
