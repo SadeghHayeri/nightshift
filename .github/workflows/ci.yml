@@ -7,8 +7,10 @@ permissions:
   contents: read
 jobs:
   python:
-    runs-on: ubuntu-latest
+    # Newer Ubuntu images have no Python 3.9, the oldest version nightshift supports.
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.9", "3.14"]
     steps:
