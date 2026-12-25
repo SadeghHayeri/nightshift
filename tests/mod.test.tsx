@@ -14,7 +14,7 @@ const task = (part: Partial<Task>): Task => ({
 })
 
 type Asked = Record<string, unknown> & { op: string }
-type Host = { runs: Run[]; tasks: Task[]; rev: string; isUp: boolean; isSet: boolean; asked: Asked[]; jobs: string[][]; toasts: string[]; notices: string[] }
+type Host = { runs: Run[]; tasks: Task[]; rev: string; isUp: boolean; isSet: boolean; isOld?: boolean; asked: Asked[]; jobs: string[][]; toasts: string[]; notices: string[] }
 
 /** Stands for Claude Code, and for the host behind the command-line tool. */
 function stage(on: any, part: Partial<Host> = {}, stored: Record<string, unknown> = {}) {
@@ -39,6 +39,7 @@ function stage(on: any, part: Partial<Host> = {}, stored: Record<string, unknown
     if (!host.isUp) return say({ error: 'could not reach box', kind: 'offline' })
     if (asked.op === 'state') return say({ ok: asked.rev === host.rev ? { now: clock.now() / 1000, rev: host.rev, same: true } : { now: clock.now() / 1000, rev: host.rev, host: 'box', work: '/home/me/nightshift', login: { ok: true }, runs: host.runs, tasks: host.tasks } })
     if (asked.op === 'log') return say({ ok: { run: host.runs[0], events: [{ who: 'you', text: 'Do it' }, { who: 'tool', text: 'Bash(ls)' }, { who: 'claude', text: 'All **done**.' }] } })
+    if (asked.op === 'name') return say(host.isOld ? { error: "The service does not know 'name'." } : { ok: { name: `about-${String(asked.prompt).split(' ').pop()}` } })
     if (asked.op === 'preview') return say({ ok: { next: [NOW + 7200, NOW + 90000] } })
 
     return say({ ok: { run: host.runs[0], task: host.tasks[0] } })
@@ -243,7 +244,47 @@ test('a new task says what its schedule means, and passes on what was chosen', a
   await ui.select({ key: 'tell', value: 'needed' })
   await ui.press({ key: 'send' })
   await clock.settle()
-  expect(host.jobs[0]).toEqual(['run', '--when', 'every monday at 8am', '--model', 'haiku', '--quiet', '--here', '--', 'check the backups'])
+  expect(host.jobs[0]).toEqual(['run', '--when', 'every monday at 8am', '--model', 'haiku', '--quiet', '--here', '--name=about-backups', '--', 'check the backups'])
+  await ui.unmount()
+})
+
+test('the form suggests a name, and the person has the last word', async ($, on) => {
+  const { host, clock } = stage(on)
+  await begin($, clock)
+  await $.command.run(typed('check the backups'))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const field = async () => (await ui.find({ key: 'name-0' }))?.props.value
+  await clock.advance(10)
+  expect(await field()).toBe('about-backups')
+  // Another text gets another name, but only once the person pauses.
+  await ui.input({ key: 'prompt-0', text: 'check the disk', kind: 'change' })
+  await clock.advance(500)
+  await ui.input({ key: 'prompt-0', text: 'check the disks', kind: 'change' })
+  await clock.advance(1100)
+  expect(await field()).toBe('about-disks')
+  expect(host.asked.filter(a => a.op === 'name').map(a => a.prompt)).toEqual(['check the backups', 'check the disks'])
+  // A name the person wrote stays, whatever they write after it.
+  await ui.input({ key: 'name-0', text: 'Disk Space', kind: 'change' })
+  await ui.input({ key: 'prompt-0', text: 'check the disks and the logs', kind: 'change' })
+  await clock.advance(2000)
+  expect(host.asked.filter(a => a.op === 'name')).toHaveLength(2)
+  await ui.press({ key: 'send' })
+  await clock.settle()
+  expect(host.jobs[0]).toEqual(['run', '--when', 'now', '--name=Disk Space', '--', 'check the disks and the logs'])
+  await ui.unmount()
+})
+
+test('without a suggestion the task still starts, and the service names it', async ($, on) => {
+  const { host, clock } = stage(on, { isOld: true })
+  await begin($, clock)
+  await $.command.run(typed('check the backups'))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await clock.advance(10)
+  expect((await ui.find({ key: 'name-0' }))?.props.value).toBe('')
+  await ui.press({ key: 'send' })
+  await clock.settle()
+  expect(host.jobs[0]).toEqual(['run', '--when', 'now', '--', 'check the backups'])
+  expect(host.toasts).toEqual([])
   await ui.unmount()
 })
 

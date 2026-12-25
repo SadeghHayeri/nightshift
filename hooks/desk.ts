@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import type { Desk, Log, Run, Tab, Task, View } from '../types'
+import type { Desk, Draft, Log, Run, Tab, Task, View } from '../types'
 import { count, date, gist, isActive, needsYou } from './format'
 import { getBusy, getDesk, getDraft, getIsOpen, getNote, getNow, getSeenAt, setBusy, setConfirm, setDesk, setDraft, setIsOpen, setLog, setMoved, setNote, setNow, setSeenAt, setTab, setView, newDraft } from './state'
 
@@ -261,19 +261,45 @@ export async function typeWhen($: EngineInterface, when: string): Promise<void> 
   $.clock.after(500, () => (mine === typed ? preview($, when) : undefined))
 }
 
+let wanted = 0
+
+/** Offer a name for what the person wrote, once they pause. It stays theirs to change, and one they wrote is never replaced. */
+export async function suggestName($: EngineInterface, prompt: string, wait = 1000): Promise<void> {
+  const mine = ++wanted
+  const isWanted = (d: Draft) => mine === wanted && d.prompt === prompt && !d.isNamed && !d.editing
+  if (prompt.trim().length < 8) return
+  $.clock.after(wait, async () => {
+    if (!isWanted(await getDraft($))) return
+    // Without an answer the field stays empty, and the service names the task when it is sent.
+    const a = await ask<{ name: string }>($, 'name', { prompt }).catch(() => undefined)
+    if (a) await setDraft($, d => (isWanted(d) ? { ...d, name: a.name, first: { ...d.first, name: a.name } } : d))
+  })
+}
+
+/** The person is writing the task. */
+export async function typePrompt($: EngineInterface, prompt: string): Promise<void> {
+  await setDraft($, d => ({ ...d, prompt }))
+  await suggestName($, prompt)
+}
+
+/** Draw the form afresh with what was typed, after it could not be sent. */
+async function redraw($: EngineInterface): Promise<void> {
+  await setDraft($, d => ({ ...d, first: { prompt: d.prompt.trim() ? d.prompt : '', name: d.name, when: d.when }, round: d.round + 1 }))
+}
+
 export async function submit($: EngineInterface): Promise<string> {
   const d = await getDraft($)
   if (!d.prompt.trim()) {
-    await setDraft($, old => ({ ...old, first: { prompt: '', when: old.when }, round: old.round + 1 }))
+    await redraw($)
     throw new Problem('Write what Claude should do first')
   }
   // What the form does not show stays as it was.
   const old = d.editing ? (await getDesk($)).tasks.find(task => task.name === d.editing) : undefined
   const kept = old ? ['--mode', old.mode, ...(old.limits.minutes ? ['--limit', String(old.limits.minutes)] : []), ...(old.send_report ? ['--send-report'] : [])] : []
   const flags = ['--when', d.when || 'now', ...kept, ...(d.model ? ['--model', d.model] : []), ...(d.isQuiet ? ['--quiet'] : []),
-    ...(d.where === 'here' ? ['--here'] : d.where ? ['--dir', d.where] : []), ...(d.editing ? ['--name', d.editing, '--replace'] : [])]
+    ...(d.where === 'here' ? ['--here'] : d.where ? ['--dir', d.where] : []), ...(d.editing ? ['--name', d.editing, '--replace'] : d.name.trim() ? [`--name=${d.name.trim()}`] : [])]
   const a = await work($, ['run', ...flags, '--', d.prompt], text => setBusy($, () => text)).catch(async (error: unknown) => {
-    await setDraft($, old => ({ ...old, first: { prompt: old.prompt, when: old.when }, round: old.round + 1 }))
+    await redraw($)
     throw error
   })
   await setDraft($, () => newDraft())

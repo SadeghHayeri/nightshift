@@ -16,6 +16,7 @@
   nightshift reply NAME "text"       answer it, or continue a finished one
   nightshift open NAME               open the live session in this terminal
   nightshift stop|dismiss|remove NAME
+  nightshift rename NAME "new name"
   nightshift now|pause|resume|archive|restore|delete TASK
 
   nightshift trust NAME|DIR          let Claude work in a folder there (asked once per project)
@@ -219,7 +220,7 @@ def cmd_task(a):
 
 def cmd_session(a):
     r = api("session", id=a.name, action=a.cmd, text=getattr(a, "text", None))["run"]
-    finish({"stop": "Stopped %s.", "dismiss": "Dismissed %s.", "remove": "Removed %s.", "reply": "Sent to %s."}[a.cmd] % r["name"], run=r)
+    finish({"stop": "Stopped %s.", "dismiss": "Dismissed %s.", "remove": "Removed %s.", "reply": "Sent to %s.", "rename": "It is now called %s."}[a.cmd] % r["name"], run=r)
 
 
 def cmd_open(a):
@@ -423,6 +424,20 @@ def session_cwd(path):
     return cwd or die("this session has no folder yet")
 
 
+def title(path):
+    """What Claude Code calls the conversation, or the name the user gave it."""
+    found = {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '-title"' in line[:60]:
+                try:
+                    d = json.loads(line)
+                    found[d.get("type")] = d.get("customTitle") or d.get("aiTitle")
+                except ValueError:
+                    pass
+    return found.get("custom-title") or found.get("ai-title") or ""
+
+
 def cmd_move(a):
     path = find_session(a.session)
     sid = os.path.basename(path)[:-6]
@@ -443,7 +458,8 @@ def cmd_move(a):
               "came along as they were, uncommitted changes included. Files that git ignores did not: dependencies, build output, .env. Processes "
               "that were running before, and the other computer's MCP servers, plugins and command-line tools, are not here. Check before you rely "
               "on one.]\n\n%s" % (host(), HOME, a.message or "Continue where you left off."))
-    r = api("run", name=a.name or os.path.basename(cwd) + "-" + sid[:4], dir=cwd, resume=sid, prompt=prompt, mode=a.mode, model=a.model)["run"]
+    about = title(path) or a.message
+    r = api("run", name=a.name or ("" if about else os.path.basename(cwd) + "-" + sid[:4]), about=about, dir=cwd, resume=sid, prompt=prompt, mode=a.mode, model=a.model)["run"]
     say("The session on this computer is unchanged. Stop using it, or the two will drift apart.")
     started(r)
 
@@ -609,6 +625,7 @@ def main():
     for name in ("stop", "dismiss", "remove"):
         command(name, cmd_session, "name")
     command("reply", cmd_session, "name", "text")
+    command("rename", cmd_session, "name", "text")
     command("log", cmd_log, "name").add_argument("-f", "--follow", action="store_true")
     command("open", cmd_open, "name")
     command("back", cmd_back, "name")

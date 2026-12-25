@@ -85,6 +85,9 @@ export type View =
 
 export type Draft = {
   prompt: string
+  name: string
+  /** The person wrote the name, so no suggestion may replace it. */
+  isNamed: boolean
   when: string
   /** '' for the shared folder, 'here' for this project, or a folder on the host. */
   where: string
@@ -93,8 +96,8 @@ export type Draft = {
   /** The task being changed, or '' for a new one. */
   editing: string
   preview: string
-  /** What the text fields hold when they are first drawn. Typing changes the values above, not these. */
-  first: { prompt: string; when: string }
+  /** What the text fields are drawn with. Typing changes the values above, not these: a new value here replaces what was typed. */
+  first: { prompt: string; name: string; when: string }
   /** Goes up to draw the fields afresh, after a submit that failed. */
   round: number
 }

@@ -149,7 +149,7 @@ claude mcp login sentry
 | `/ns move` | move this session there, with its project |
 | `/ns move get the tests green` | the same, and say what comes next |
 | `/ns back api-1a2b` | bring a session and its work back |
-| `/ns fix the new Sentry issues` | fill in a new task: when, in which project, with which model |
+| `/ns fix the new Sentry issues` | fill in a new task: its name, when, in which project, with which model |
 | `/ns run audit this machine` | start it right away, without a project |
 | `/ns api-1a2b` | read one session, reply to it, stop it |
 | `/ns open api-1a2b` | open the live session in this terminal (Ctrl+Z returns) |
@@ -157,6 +157,8 @@ claude mcp login sentry
 | `/ns tasks` | see what ran once |
 
 When you just ask Claude, it has tools to start, schedule, read and steer tasks, and to move the session. They go through Claude Code's normal permission questions.
+
+The form suggests a short name for what you wrote, such as `sentry-fixes`, and you can change it before you start the task. A task you don't name gets one the same way, and a session you move is named after its conversation. `nightshift rename` gives a session another name later.
 
 ### Schedule a task
 

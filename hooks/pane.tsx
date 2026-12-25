@@ -1,7 +1,7 @@
 import type { EngineInterface, On, RenderChildren } from 'claude-code'
 
 import type { Desk, Draft, Past, Run, Tab, Task } from '../types'
-import { act, ask, forget, go, moveSession, PANE, preview, refresh, submit, takeOver, tick, typeWhen, work } from './desk'
+import { act, ask, forget, go, moveSession, PANE, preview, refresh, submit, takeOver, tick, typePrompt, typeWhen, work } from './desk'
 import type { Done } from './desk'
 import { age, ago, canAnswer, clip, count, date, gist, hostNow, isActive, isFresh, isSingle, markOf, MARKS, needsYou, pad, pastText, span, tidy, trouble, until, width } from './format'
 import { getBusy, getConfirm, getDesk, getDraft, getLog, getNote, getNow, getSeenAt, getTab, getView, setBusy, setConfirm, setDraft, setIsOpen, setSeenAt, setTab, setView, newDraft } from './state'
@@ -277,7 +277,11 @@ export function drawPane(on: On): void {
         <Box flexDirection="column" gap={1} paddingLeft={1}>
           {heading(d.editing ? `Change ${d.editing}` : `New task on ${known.host}`)}
           <Input key={`prompt-${d.round}`} rows={3} placeholder="What should Claude do?" value={d.first.prompt} submitLabel={verb.toLowerCase()} autoFocus
-            onInput={prompt => void set({ prompt })} onSubmit={prompt => void set({ prompt }).then(send)} />
+            onInput={prompt => void typePrompt($, prompt)} onSubmit={prompt => void set({ prompt }).then(send)} />
+          {!d.editing && (
+            <Input key={`name-${d.round}`} label="Name" placeholder={d.isNamed ? 'chosen for you if you leave it empty' : 'suggested from what you write'} value={d.first.name}
+              submitLabel={verb.toLowerCase()} onInput={name => void set({ name, isNamed: true })} onSubmit={name => void set({ name }).then(send)} />
+          )}
           <Box flexDirection="column">
             <Input key={`when-${d.round}`} label="When" placeholder={PHRASES} value={d.first.when} submitLabel={verb.toLowerCase()}
               onInput={when => void typeWhen($, when)} onSubmit={when => void set({ when }).then(send)} />

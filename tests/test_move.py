@@ -110,6 +110,17 @@ class Move(unittest.TestCase):
         self.assertEqual(self.there("cd %s && git show %s:loose.txt" % (self.project, ref)), "loose")
         self.assertFalse(os.path.exists(copy + "/loose.txt"))
 
+    def test_a_moved_session_is_named_after_its_conversation(self):
+        with open(self.transcript, "a") as fh:
+            fh.write(json.dumps({"type": "ai-title", "aiTitle": "Feed the fish", "sessionId": SID}) + "\n")
+        self.assertEqual(self.tool("move", SID)[0]["run"]["name"], "feed-the-fish")
+        self.tool("stop", "feed-the-fish")
+        with open(self.transcript, "a") as fh:
+            fh.write(json.dumps({"type": "custom-title", "customTitle": "Billing refactor", "sessionId": SID}) + "\n")
+        run = self.tool("move", SID, "--message=nothing")[0]["run"]
+        self.assertEqual(run["name"], "billing-refactor")           # the user's own title counts more
+        self.assertIn("rename-me", self.tool("rename", run["name"], "Rename me")[0]["text"])
+
     def session(self, run):
         for _ in range(50):
             r = json.loads(self.there("echo '{\"op\":\"log\",\"id\":\"%s\"}' | python3 ~/.nightshift/nightshift.py call" % run["id"]))["ok"]["run"]

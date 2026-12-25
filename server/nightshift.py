@@ -9,7 +9,7 @@ starts them, watches `claude agents --json`, keeps the schedules and sends notif
 
 It listens on a Unix socket that only its user can open. Your computer reaches it through SSH.
 """
-import functools, glob, hashlib, json, os, platform, re, shutil, socket, socketserver, subprocess, sys, threading, time, traceback, urllib.request, uuid
+import functools, glob, hashlib, itertools, json, os, platform, re, shutil, socket, socketserver, subprocess, sys, threading, time, traceback, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -382,11 +382,30 @@ def check_spec(d):
             raise Problem("The time limit must be a number of minutes")
         if value:
             limits[key] = value
-    name = slug(d.get("name") or " ".join(prompt.split()[:5]))
-    if not name:
-        raise Problem("Give it a name with letters or numbers")
+    name = slug(d.get("name") or "")
+    if d.get("name") and not name:
+        raise Problem("Give it a name with English letters or numbers")
     return {"name": name, "prompt": prompt, "dir": workdir(d.get("dir"), d.get("client_home")), "model": model, "mode": mode,
             "limits": limits, "quiet": bool(d.get("quiet")), "send_report": bool(d.get("send_report"))}
+
+
+NAMING = """You name tasks for a list. The user's message is a task for someone else: do not do it, only name it. Answer with nothing but the name: two to four lowercase English words joined by hyphens that say what the task is about, such as blog-queue-check or sentry-fixes. Leave out how often or when it runs, and words like task, schedule, daily, weekly or notify."""
+OFTEN = re.compile(r"\b(hourly|daily|nightly|weekly|monthly)-|-(hourly|daily|nightly|weekly|monthly)\b")     # small models put these in all the same
+
+
+def name_for(text):
+    """A name for what the user gave none: from a small model, or else the first words. It must not keep a task from starting."""
+    name = ""
+    try:
+        p = claude("-p", "--model", "haiku", "--tools", "", "--no-session-persistence", "--setting-sources", "user", "--settings", '{"disableAllHooks": true}',
+                   "--strict-mcp-config", "--system-prompt", NAMING, "--", text[:2000], timeout=15)
+        name = OFTEN.sub("", slug(p.stdout)) if not p.returncode and len(p.stdout) <= 40 else ""       # anything longer is not a name
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log("no name from Claude:", e)
+    name = name or slug(" ".join(text.split()[:5])) or "task"
+    with lock:
+        taken = {r["name"] for r in state["runs"].values()} | set(state["tasks"])
+    return next(x for x in itertools.chain([name], ("%s-%d" % (name, n) for n in itertools.count(2))) if x not in taken)
 
 
 def with_history(task):
@@ -803,12 +822,22 @@ def op_preview(d):
     return {"schedule": expr, "next": times}
 
 
+def op_name(d):
+    """A name to offer while the user is still writing the task."""
+    prompt = (d.get("prompt") or "").strip()
+    if not prompt:
+        raise Problem("Say what Claude should do")
+    return {"name": name_for(prompt)}
+
+
 def op_run(d):
     """Start a task now, or save it to run later when "when" says so."""
     spec, when = check_spec(d), (d.get("when") or "now").strip()
-    if when.lower() == "now":
+    now = when.lower() == "now"
+    expr, tz, times = (None, None, None) if now else plan(d)
+    spec["name"] = spec["name"] or name_for(d.get("about") or spec["prompt"])
+    if now:
         return {"run": start(spec, "moved" if d.get("resume") else "once", None, d.get("resume"))}
-    expr, tz, times = plan(d)
     with lock:
         old = state["tasks"].get(spec["name"])
         if old and not d.get("replace"):
@@ -863,6 +892,13 @@ def op_session(d):
         reply(run, d.get("text"))
     elif action == "dismiss":
         dismiss(run)
+    elif action == "rename":
+        name = slug(d.get("text") or "")
+        if not name:
+            raise Problem("Give it a name with English letters or numbers")
+        with lock:
+            run["name"] = name
+            save()
     elif action == "retry":         # the user may have trusted the folder just now
         run["tried"], run["queued"] = 0, time.time()
         wake.set()
@@ -892,7 +928,7 @@ def op_notify(d):
     return {"sent": True}
 
 
-OPS = {"state": op_state, "log": op_log, "preview": op_preview, "run": op_run, "task": op_task, "session": op_session, "notify": op_notify}
+OPS = {"state": op_state, "log": op_log, "preview": op_preview, "name": op_name, "run": op_run, "task": op_task, "session": op_session, "notify": op_notify}
 
 
 def answer(raw):

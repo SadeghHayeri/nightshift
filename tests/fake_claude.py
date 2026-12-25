@@ -19,7 +19,11 @@ def save():
     json.dump(db, open(DB, "w"))
 
 
-if args[0] == "--bg":
+if args[0] == "-p":                 # asked for a name
+    if "fish" not in args[-1]:
+        sys.exit("Not signed in")
+    print("daily-feed-the-fish" if "feed" in args[-1] else "I can't name this one, because it is not clear what it is about.")
+elif args[0] == "--bg":
     if not os.path.exists(os.getcwd() + "/.trusted") and not os.path.exists(HOME + "/trust-all"):
         sys.exit("Workspace not trusted. Run `claude` in it once and accept the trust prompt")
     prompt = args[args.index("--") + 1]

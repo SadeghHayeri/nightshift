@@ -3,7 +3,7 @@
 
     NIGHTSHIFT_HOST=homelab NIGHTSHIFT_SSH=$PWD/tests/demo_ssh.py claude --plugin-dir .
 """
-import json, sys, time
+import json, re, sys, time
 
 if not sys.argv[-1].endswith("nightshift.py call'") and "nightshift.py call" not in sys.argv[-1]:
     sys.exit("This is a pretend host: it only shows things.")
@@ -89,6 +89,9 @@ elif ask["op"] == "log":
     answer = {"run": one, "events": [{"who": "you", "text": one["prompt"]}] + ([{"who": "claude", "text": said}] if said else [{"who": "tool", "text": one["activity"]}])}
 elif ask["op"] == "preview":
     answer = {"next": [now + 3 * D, now + 10 * D]}
+elif ask["op"] == "name":
+    time.sleep(1.5)
+    answer = {"name": "-".join(re.findall("[a-z0-9]+", ask["prompt"].lower())[:3]) or "task"}
 else:
     print(json.dumps({"error": "This is a pretend host: it only shows things.", "kind": "problem"}))
     sys.exit()

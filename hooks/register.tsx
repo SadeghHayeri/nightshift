@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Run, Tab, Task } from '../types'
 import { drawBand } from './band'
-import { ask, moveSession, openPane, Problem, readLog, refresh, said, setNotifications, takeOver, tick, work } from './desk'
+import { ask, moveSession, openPane, Problem, readLog, refresh, said, setNotifications, suggestName, takeOver, tick, work } from './desk'
 import type { Done } from './desk'
 import { gist, needsYou, pastText, until } from './format'
 import { bringBack, drawPane, receipt, setUp } from './pane'
@@ -38,7 +38,7 @@ const TOOLS = [
       required: ['prompt'],
       properties: {
         prompt: { type: 'string', description: 'Everything the session needs to know to do the task' },
-        name: { type: 'string', description: 'Short, lowercase, with hyphens' },
+        name: { type: 'string', description: 'Two to four words that say what it is about, lowercase, with hyphens, such as blog-queue-check. Leave out how often it runs, and words like task or schedule.' },
         when: { type: 'string', description: 'Default: now. Or: in 2 hours, tomorrow 9:00, every day at 9:00, sundays 11:17, weekdays 18:00, every 6 hours, 2027-01-15 09:00, or a systemd calendar expression. In the user\'s time zone.' },
         project: { type: 'string', description: 'Default: none. "here" copies the current project over, uncommitted changes included, and works in it. Or the path of a folder that is already on that machine.' },
         model: { type: 'string', description: 'opus, sonnet, haiku or fable. Leave out for that machine\'s default.' },
@@ -58,11 +58,11 @@ const TOOLS = [
   },
   {
     name: 'control',
-    description: 'Steer a session or scheduled task on the user\'s always-on machine (nightshift). For a session: stop, reply (needs text; continues a finished session or answers a waiting one), dismiss (what it asks for needs no answer), remove. For a scheduled task: run_now, pause, resume, archive (stops it and keeps its history), restore, delete.',
+    description: 'Steer a session or scheduled task on the user\'s always-on machine (nightshift). For a session: stop, reply (needs text; continues a finished session or answers a waiting one), dismiss (what it asks for needs no answer), rename (needs text), remove. For a scheduled task: run_now, pause, resume, archive (stops it and keeps its history), restore, delete.',
     inputSchema: {
       type: 'object',
       required: ['name', 'action'],
-      properties: { name: NAME, action: { type: 'string', enum: ['stop', 'reply', 'dismiss', 'remove', ...TASK_ACTIONS] }, text: { type: 'string', description: 'The message, for reply' } },
+      properties: { name: NAME, action: { type: 'string', enum: ['stop', 'reply', 'dismiss', 'rename', 'remove', ...TASK_ACTIONS] }, text: { type: 'string', description: 'The message, for reply, or the new name, for rename' } },
     },
     searchHint: 'stop, answer, pause or delete a background session or schedule',
   },
@@ -228,6 +228,7 @@ export const register: Register = (on, options) => {
       else {
         await setDraft($, () => newDraft({ prompt: e.args.trim() }))
         await openPane($, { at: 'new' })
+        await suggestName($, e.args.trim(), 0)
       }
 
       return {}

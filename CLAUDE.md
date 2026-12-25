@@ -38,6 +38,7 @@ There are three programs in two languages, joined by JSON:
 
 - Service replies are `{"ok": …}` or `{"error": text, "kind"?: …}`. With `--json`, the tool prints one object per line: `{"say"}` for steps, then `{"done"}` or `{"error", "kind"}`. The plugin acts on `kind`: `setup` shows the first-run screen, `empty` means there is no conversation to move, anything else while polling counts as offline.
 - `Run` and `Task` in `types/index.d.ts` mirror the dictionaries the service builds. Nothing checks that they agree.
+- What the user gives no name is named by `name_for()` in the service: a short `claude -p` with Haiku, or the first words if that fails. The form asks for the same name while the person writes (`suggestName()`, request `name`) and stops once they write one themselves. A move passes the conversation's title as `about`, because its prompt says nothing. A name must be there before the start, since it goes into the briefing and, for a schedule, is its key.
 - `op_state` sends a selection (`worth_showing()`): everything active or waiting, the last 8 runs of each schedule, and the last 40 others.
 - `receipt()` in `hooks/pane.tsx` picks lines of the tool's output by how they begin (`Not copied`, `No files`, `The copy there`, `The remote's`). Rewording those messages in `bin/nightshift` drops them from what the user sees after a move.
 - The time phrases are parsed only by `expression()` in the service, but are described in `HELP` there, in the tool's docstring, in `TOOLS` in `register.tsx` and in the README.
@@ -61,6 +62,8 @@ There are three programs in two languages, joined by JSON:
 - **Stored state:** `upgrade()` brings an older `state.json` up to date when the service starts.
 
 ### In the pane
+
+An `Input` keeps what was typed until it is drawn with another `value`. That is how a suggested name gets into its field (`first` in `Draft`) without a new key, which would lose the cursor.
 
 Claude Code keeps the cursor where the person moved it, by the element's key. So `go()` takes the key to start on, and a row that can be in several lists has the tab in its key (`rowKey()`). A key that nothing in the pane listens to goes to the prompt and takes the cursor along.
 

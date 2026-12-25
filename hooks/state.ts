@@ -6,18 +6,18 @@ import type { Desk, Draft, Log, Note, Tab, View } from '../types'
 const EMPTY: Desk = {
   phase: 'loading', problem: '', at: 0, asked: 0, skew: 0, rev: '', host: '', work: '', isSignedIn: true, runs: [], tasks: [],
 }
-const BLANK = { prompt: '', when: 'now', where: '', model: '', isQuiet: false, editing: '', preview: '' }
+const BLANK = { prompt: '', name: '', isNamed: false, when: 'now', where: '', model: '', isQuiet: false, editing: '', preview: '' }
 
 export const newDraft = (part: Partial<Omit<Draft, 'first' | 'round'>> = {}): Draft => {
   const whole = { ...BLANK, ...part }
 
-  return { ...whole, first: { prompt: whole.prompt, when: whole.when }, round: 0 }
+  return { ...whole, first: { prompt: whole.prompt, name: whole.name, when: whole.when }, round: 0 }
 }
 
 const desk = atom({ plugin: 'nightshift', key: 'desk' } as const, EMPTY, { shape: 'desk-2' })
 const view = atom({ plugin: 'nightshift', key: 'view' } as const, { at: 'list' } as View, { shape: 'view-1' })
 const tab = atom({ plugin: 'nightshift', key: 'tab' } as const, 'inbox' as Tab)
-const draft = atom({ plugin: 'nightshift', key: 'draft' } as const, newDraft(), { shape: 'draft-2' })
+const draft = atom({ plugin: 'nightshift', key: 'draft' } as const, newDraft(), { shape: 'draft-3' })
 const log = atom({ plugin: 'nightshift', key: 'log' } as const, { id: '', events: [] } as Log, { shape: 'log-1' })
 const note = atom({ plugin: 'nightshift', key: 'note' } as const, null as Note, { shape: 'note-1' })
 const busy = atom({ plugin: 'nightshift', key: 'busy' } as const, '')

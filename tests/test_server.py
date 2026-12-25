@@ -248,6 +248,22 @@ class Service(unittest.TestCase):
         self.assertEqual(sum("closed it" in p for p in prompts), 1)
         self.ok(op="task", name="hourly", action="delete")
 
+    def test_names(self):
+        name = lambda prompt, **more: next(iter(self.ok(op="run", prompt=prompt, **more).values()))["name"]
+        self.assertEqual(name("nothing: please feed all of my fish"), "feed-the-fish")
+        self.assertEqual(name("nothing: feed the fish", when="every hour", tz=TZ), "feed-the-fish-2")
+        self.assertEqual(name("nothing to say about fish"), "nothing-to-say-about-fish")        # what came back was no name
+        self.assertEqual(name("nothing", about="look at the logs of today"), "look-at-the-logs-of")
+        self.assertEqual(name("nothing", about="ماهی"), "task")
+        self.assertEqual(self.ok(op="name", prompt="feed my fish"), {"name": "feed-the-fish-3"})        # only offered: nothing has it yet
+        self.assertEqual(self.ok(op="name", prompt="feed my fish"), {"name": "feed-the-fish-3"})
+        self.refused("Say what", op="name", prompt=" ")
+        self.refused("letters or numbers", op="run", prompt="nothing", name="!?")
+        self.assertEqual(self.ok(op="session", id="task", action="rename", text="Persian Fish")["run"]["name"], "persian-fish")
+        self.refused("no session called", op="session", id="task", action="rename", text="x")
+        self.refused("letters or numbers", op="session", id="persian-fish", action="rename", text=" ")
+        self.ok(op="task", name="feed-the-fish-2", action="delete")
+
     def test_a_waiting_run_whose_process_is_gone(self):
         self.ok(op="run", prompt="ghost", name="haunted", when="every hour", tz=TZ)
         first = self.ok(op="task", name="haunted", action="run")["run"]["id"]
